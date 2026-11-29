@@ -6,7 +6,9 @@ from scipy.optimize import curve_fit
 from scipy.stats import chi2
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from scipy.stats import wilcoxon, mannwhitneyu, spearmanr
+from matplotlib.ticker import LogLocator, LogFormatterMathtext
+from matplotlib.patches import Patch
+from scipy.stats import wilcoxon, mannwhitneyu, spearmanr, kruskal
 
 FONT_SIZE = 20
 plt.rcParams.update({
@@ -20,13 +22,13 @@ plt.rcParams.update({
     'legend.markerscale': 1.0
 })
 
-BASE_DIR = Path(r"C:\Users\wzt0020\Box\SEP_Box\SGPS_data")
+BASE_DIR = Path(r"C:\Users\Will\Box\SEP_Box\SGPS_data")
 
 # Import event peak data
 df_event_peaks = pd.read_parquet(BASE_DIR / "SEP_event_peaks_summary.parquet")
 
 # Import updated SEP event catalog
-catalog_path = Path(r"C:\Users\wzt0020\Box\SEP_Box\SGPS_data\updated_sep_catalog.csv")
+catalog_path = Path(r"C:\Users\Will\Box\SEP_Box\SGPS_data\updated_sep_catalog.csv")
 sep_catalog = pd.read_csv(catalog_path, encoding='utf-8-sig')
 sep_catalog.columns = sep_catalog.columns.str.strip()
 
@@ -69,9 +71,11 @@ pfu_lookup = (
     .to_dict()
 )
 
-#%% Create Ellison & Ramaty fit
+#%% Create Fitting Functions
+# Create Ellison & Ramaty fit
 # Original formulation: https://scixplorer.org/abs/1985ApJ...298..400E/abstract?fromADS=true&ads_compat=1
 # GLE Study: https://link.springer.com/article/10.1007/s11214-012-9884-2
+
 # =============================================================================
 #    Ellison & Ramaty (1985): j(E) = j0 * E^(-gamma) * exp(-E / E0)
 # =============================================================================
@@ -85,7 +89,7 @@ def ellison_ramaty(E, log10_j0, gamma, E0):
     return 10.0 ** ellison_ramaty_log10(E, log10_j0, gamma, E0)
 
 
-#%% Create Band Function Fit
+# Create Band Function Fit
 # Original formulation: https://scixplorer.org/abs/1993ApJ...413..281B/abstract?fromADS=true&ads_compat=1
 # SEPEM Study https://www.aanda.org/articles/aa/full_html/2024/11/aa50046-24/aa50046-24.html
 # =============================================================================
@@ -108,7 +112,7 @@ def band_log10(E, log10_j0, gamma_a, delta_gamma, E0):
     low_E = log10_j0 - gamma_a * np.log10(E) - (E / E0) * np.log10(np.e)
     high_E = (log10_j0 - gamma_b * np.log10(E) + delta_gamma * np.log10(E_break) - delta_gamma * np.log10(np.e))
 
-    return np.where(E <= E_break, low_E, high_E)
+    return np.where(E < E_break, low_E, high_E)
 
 def band(E, log10_j0, gamma_a, delta_gamma, E0):
     """Returns linear Flux for the Band function."""
@@ -283,16 +287,76 @@ df_fits = pd.DataFrame(fit_records)
 df_fits.to_parquet(BASE_DIR / f"SEP_spectral_fits_{mode_tag}.parquet", index=False)
 df_fits.to_csv(BASE_DIR / f"SEP_spectral_fits_{mode_tag}.csv", index=False)
 
-print(f"Completed fits for {len(df_fits)} Absolute Max spectra).")
-print("\n--- Best Model Counts ---")
-print(df_fits['BestModel_BIC'].value_counts(dropna=False))
-print(df_fits['BestModel_AICc'].value_counts(dropna=False))
-print("\n--- Median Reduced Chi-Squared ---")
-print(f"ER median chi2_red:   {df_fits['ER_chi2_red'].median():.3f} (p >= 0.05: {(df_fits['ER_pval'].dropna() >= 0.05).mean():.1%})")
-print(f"Band median chi2_red: {df_fits['Band_chi2_red'].median():.3f} (p >= 0.05: {(df_fits['Band_pval'].dropna() >= 0.05).mean():.1%})")
+# Summary Table: Spectral Fit Performance Grouped by East & West
+def fmt_pct_good(p_series):
+    """Returns formatted 'XX.X% (good/total)' for p >= 0.05."""
+    valid = p_series.dropna()
+    if valid.empty:
+        return "N/A"
+    n_good = int((valid >= 0.05).sum())
+    return f"{n_good / len(valid):.1%} ({n_good}/{len(valid)})"
 
-print("\n--- Event Counts by S-Scale (unique events) ---")
-print(df_fits.drop_duplicates(subset='Event')['S_Scale'].value_counts())
+
+def summarize_fits(df_sub, sel_col='BestModel_AICc'):
+    n_total = len(df_sub)
+
+    # Subsets where each model was selected as best
+    df_er_sel = df_sub[df_sub[sel_col] == 'EllisonRamaty']
+    df_band_sel = df_sub[df_sub[sel_col] == 'Band']
+
+    # Combined p-values of whichever model won for each spectrum
+    winning_p = pd.concat([df_er_sel['ER_pval'], df_band_sel['Band_pval']])
+
+    return {
+        'Total Spectra':             n_total,
+        'Unique Events':             df_sub['Event'].nunique(),
+        'BIC: Ellison-Ramaty':       int((df_sub['BestModel_BIC'] == 'EllisonRamaty').sum()),
+        'BIC: Band':                 int((df_sub['BestModel_BIC'] == 'Band').sum()),
+        'BIC: None/Failed':          int(df_sub['BestModel_BIC'].isna().sum()),
+        'AICc: Ellison-Ramaty':      int((df_sub['BestModel_AICc'] == 'EllisonRamaty').sum()),
+        'AICc: Band':                int((df_sub['BestModel_AICc'] == 'Band').sum()),
+        'AICc: None/Failed':         int(df_sub['BestModel_AICc'].isna().sum()),
+        'ER Median chi2_red (All)':  f"{df_sub['ER_chi2_red'].median():.3f}",
+        'ER p >= 0.05 (All)':        fmt_pct_good(df_sub['ER_pval']),
+        'ER p >= 0.05 (Selected)':   fmt_pct_good(df_er_sel['ER_pval']),
+        'Band Median chi2_red (All)': f"{df_sub['Band_chi2_red'].median():.3f}",
+        'Band p >= 0.05 (All)':      fmt_pct_good(df_sub['Band_pval']),
+        'Band p >= 0.05 (Selected)': fmt_pct_good(df_band_sel['Band_pval']),
+        'Winning Model p >= 0.05':   fmt_pct_good(winning_p),
+    }
+
+summary_cols = {}
+for orient in ['East', 'West']:
+    df_o = df_fits[df_fits['Orientation'] == orient]
+    if not df_o.empty:
+        summary_cols[orient] = summarize_fits(df_o, sel_col='BestModel_AICc')
+summary_cols['All'] = summarize_fits(df_fits, sel_col='BestModel_AICc')
+
+df_fit_summary = pd.DataFrame(summary_cols)
+df_fit_summary.index.name = 'Metric'
+
+print(f"\n{'='*75}")
+print(f"Absolute Max Spectral Fit Summary (mode={mode_tag})")
+print(f"{'='*75}")
+print(df_fit_summary.to_string())
+
+# Event Counts by S-Scale (unique events per orientation & overall)
+s_scale_order = ['Below S1', 'S1', 'S2', 'S3', 'S4', 'S5', 'Unknown']
+s_scale_table = pd.DataFrame({
+    'East': df_fits[df_fits['Orientation'] == 'East'].drop_duplicates('Event')['S_Scale'].value_counts(),
+    'West': df_fits[df_fits['Orientation'] == 'West'].drop_duplicates('Event')['S_Scale'].value_counts(),
+    'All':  df_fits.drop_duplicates('Event')['S_Scale'].value_counts(),
+}).reindex([s for s in s_scale_order if s in df_fits['S_Scale'].unique()]).fillna(0).astype(int)
+s_scale_table.index.name = 'S_Scale'
+
+print(f"\n{'='*45}")
+print("Unique Event Counts by NOAA S-Scale")
+print(f"{'='*45}")
+print(s_scale_table.to_string())
+
+# Optional: save both tables
+df_fit_summary.to_csv(BASE_DIR / f"Fit_Performance_Summary_{mode_tag}.csv")
+s_scale_table.to_csv(BASE_DIR / f"Event_Counts_By_S_Scale_{mode_tag}.csv")
 
 #%% Plot All Absolute Max Energy Spectra with Fits (Color = East/West, Shape = Satellite)
 PLOT_BOOL = False
@@ -587,7 +651,7 @@ def plot_corr_heatmap(corr_mat, pval_mat, title, save_path, figsize=(8, 7)):
             v = vals[i, j]
             if np.isnan(v):
                 continue
-            stars = "" if i == j else p_to_stars(pvals_adj[i, j])  # <-- update this line
+            stars = "" if i == j else p_to_stars(pvals_adj[i, j])
             cell_text = f"{v:.2f}\n{stars}" if stars else f"{v:.2f}"
             txt_color = 'white' if abs(v) > 0.55 else 'black'
             ax.text(
@@ -707,7 +771,7 @@ if not GROUP_BY_ORIENTATION_ONLY:
             })
 
     df_ew_per_sat = pd.DataFrame(per_sat_rows)
-    df_ew_per_sat.to_csv(BASE_DIR / f"East_West_Parameter_Stats_Per_Satellite.csv", index=False)
+    df_ew_per_sat.to_csv(corr_dir / f"East_West_Parameter_Stats_Per_Satellite.csv", index=False)
 
     for sat, df_out in df_ew_per_sat.groupby('Satellite'):
         print(f"\n{'='*90}")
@@ -764,12 +828,12 @@ for col, model, is_log in params_to_test:
             wilcoxon_stat, wilcoxon_p = wilcoxon(diff, alternative='two-sided')
 
     # 2. Unpaired data (Mann-Whitney U on full East vs. West distributions for reference)
+    # Used to compare to Wilcoxon paired test showing that assuming independence masks E/W differences
     east_all = df_fits.loc[df_fits['Orientation'] == 'East', col].dropna()
     west_all = df_fits.loc[df_fits['Orientation'] == 'West', col].dropna()
     if is_log:
         east_all = east_all[east_all > 0]
         west_all = west_all[west_all > 0]
-
     mwu_p = np.nan
     if len(east_all) >= 3 and len(west_all) >= 3:
         _, mwu_p = mannwhitneyu(east_all, west_all, alternative='two-sided')
@@ -788,43 +852,54 @@ for col, model, is_log in params_to_test:
     })
 
 df_ew_stats = pd.DataFrame(stat_rows)
-df_ew_stats.to_csv(BASE_DIR / f"East_West_Parameter_Stats_{mode_tag}.csv", index=False)
+df_ew_stats.to_csv(corr_dir / f"East_West_Parameter_Stats_{mode_tag}.csv", index=False)
 
 print(df_ew_stats.to_string(index=False, float_format=lambda x: f"{x:.4g}"))
 
 
 #%% Plot ER and Band Fit Parameter Histograms (Absolute Peak, East vs. West)
+# Output directory and consistent orientation color palette
 hist_dir = BASE_DIR / "Stat_Plots"
 hist_dir.mkdir(parents=True, exist_ok=True)
-
 orient_colors = {'East': '#1f77b4', 'West': '#ff7f0e'}
 
+# Parameter specs: (column_name, x_label, is_log_axis, convert_from_log10, linear_bin_width)
 er_params = [
-    ('ER_log10_j0', r'$\log_{10}(j_0)$', False),
-    ('ER_gamma',    r'$\gamma$',         False),
-    ('ER_E0',       r'$E_0$ (MeV)',      True),
+    ('ER_log10_j0', r'$j_0$',       True,  True,  None),
+    ('ER_gamma',    r'$\gamma$',    False, False, 0.25),
+    ('ER_E0',       r'$E_0$ (MeV)', True,  False, None),
 ]
 
 band_params = [
-    ('Band_log10_j0', r'$\log_{10}(j_0)$',          False),
-    ('Band_gamma_a',  r'$\gamma_a$',                False),
-    ('Band_gamma_b',  r'$\gamma_b$',                False),
-    ('Band_E0',       r'$E_0$ (MeV)',               True),
-    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True),
+    ('Band_log10_j0', r'$j_0$',                      True,  True,  None),
+    ('Band_gamma_a',  r'$\gamma_a$',                 False, False, 0.25),
+    ('Band_gamma_b',  r'$\gamma_b$',                 False, False, 0.5),
+    ('Band_E0',       r'$E_0$ (MeV)',                True,  False, None),
+    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True,  False, None),
 ]
 
-def plot_param_histograms(df_sub, params, model_name, save_path, bins=20):
+
+# Plots a grid of overlaid East/West histograms with shared bin edges and median markers
+def plot_param_histograms(
+    df_sub, params, model_name, save_path, bins=20, bins_per_decade=4, y_pad=1.25
+):
     n_params = len(params)
     ncols = 3
     nrows = int(np.ceil(n_params / ncols))
 
-    fig, axes = plt.subplots(nrows, ncols, figsize=(6 * ncols, 4.5 * nrows))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6 * ncols, 6.0 * nrows))
     axes = np.atleast_1d(axes).ravel()
 
-    for ax, (col, xlabel, is_log) in zip(axes, params):
+    for ax, (col, xlabel, is_log, from_log10, bin_width) in zip(axes, params):
         vals_east = df_sub.loc[df_sub['Orientation'] == 'East', col].dropna()
         vals_west = df_sub.loc[df_sub['Orientation'] == 'West', col].dropna()
 
+        # Convert log10-stored parameters (e.g., log10_j0) back to linear space for plotting
+        if from_log10:
+            vals_east = 10.0 ** vals_east
+            vals_west = 10.0 ** vals_west
+
+        # Exclude non-positive values before applying log scaling
         if is_log:
             vals_east = vals_east[vals_east > 0]
             vals_west = vals_west[vals_west > 0]
@@ -834,36 +909,64 @@ def plot_param_histograms(df_sub, params, model_name, save_path, bins=20):
             ax.set_title(f"{xlabel} (No Data)")
             continue
 
+        # Compute shared bin edges so East and West bars align cleanly
         if is_log:
-            bin_edges = np.logspace(np.log10(combined.min()), np.log10(combined.max()), bins + 1)
+            # Snap bounds to log_step so powers of 10 fall on bin edges without padding empty decades
+            log_step = 1.0 / bins_per_decade
+            log_min = np.floor(np.log10(combined.min()) / log_step) * log_step
+            log_max = np.ceil(np.log10(combined.max()) / log_step) * log_step
+            if log_max == log_min:
+                log_max = log_min + log_step
+
+            # Half-step buffer prevents floating-point overshoot past log_max
+            bin_edges = 10.0 ** np.arange(log_min, log_max + log_step / 2, log_step)
             ax.set_xscale('log')
+            ax.xaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
+            ax.xaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
+        elif bin_width is not None:
+            # Snap linear bounds to exact multiples of bin_width
+            low = np.floor(combined.min() / bin_width) * bin_width
+            high = np.ceil(combined.max() / bin_width) * bin_width
+            if high == low:
+                high = low + bin_width
+            bin_edges = np.arange(low, high + bin_width / 2, bin_width)
         else:
             bin_edges = np.linspace(combined.min(), combined.max(), bins + 1)
 
+        # Draw overlaid histograms and dashed median reference lines
         for orient, vals in [('East', vals_east), ('West', vals_west)]:
             if vals.empty:
                 continue
             color = orient_colors[orient]
             med = vals.median()
+            med_str = f"{med:.2e}" if from_log10 else f"{med:.2f}"
+
             ax.hist(
                 vals, bins=bin_edges, alpha=0.5, color=color, edgecolor='black',
-                linewidth=0.8, label=f"{orient} (n={len(vals)}, med={med:.2f})"
+                linewidth=0.8, label=f"{orient} (n={len(vals)}, med={med_str})"
             )
             ax.axvline(med, color=color, linestyle='--', linewidth=1.8)
+
+        # Pad upper y-limit so the legend sits in open headroom above the tallest bar
+        _, ymax = ax.get_ylim()
+        ax.set_ylim(0, ymax * y_pad)
 
         ax.set_xlabel(xlabel)
         ax.set_ylabel('Count')
         ax.grid(True, linestyle='--', alpha=0.4)
-        ax.legend(fontsize=14)
+        ax.legend(loc='upper right', fontsize=13, framealpha=0.9)
 
+    # Hide unused grid panels when n_params is not a multiple of ncols
     for ax in axes[n_params:]:
         ax.set_visible(False)
 
-    fig.suptitle(f"{model_name} Fit Parameters — Absolute Peak (East vs. West)", y=1)
+    fig.suptitle(f"{model_name} Fit Parameters — Absolute Peak (East vs. West)", y=1.01)
     plt.tight_layout()
     fig.savefig(save_path, dpi=300, bbox_inches='tight')
     plt.close(fig)
 
+
+# Generate and save histogram grids for both spectral models
 plot_param_histograms(
     df_fits, er_params, 'Ellison-Ramaty',
     hist_dir / f"ER_Parameters_TotalMaxFlux_Hist_{mode_tag}.png"
@@ -876,61 +979,95 @@ plot_param_histograms(
 print(f"Saved parameter histograms to {hist_dir}")
 
 #%% Plot ER and Band Fit Parameter Histograms by NOAA S-Scale (Shared Global X-Axis)
+# Output directory and consistent orientation color palette
 hist_dir = BASE_DIR / "Stat_Plots" / "By_S_Scale"
 hist_dir.mkdir(parents=True, exist_ok=True)
-
 orient_colors = {'East': '#1f77b4', 'West': '#ff7f0e'}
 
+# Parameter specs: (column_name, x_label, is_log_axis, convert_from_log10, linear_bin_width)
 er_params = [
-    ('ER_log10_j0', r'$\log_{10}(j_0)$', False),
-    ('ER_gamma',    r'$\gamma$',         False),
-    ('ER_E0',       r'$E_0$ (MeV)',      True),
+    ('ER_log10_j0', r'$j_0$',       True,  True,  None),
+    ('ER_gamma',    r'$\gamma$',    False, False, 0.25),
+    ('ER_E0',       r'$E_0$ (MeV)', True,  False, None),
 ]
 
 band_params = [
-    ('Band_log10_j0', r'$\log_{10}(j_0)$',           False),
-    ('Band_gamma_a',  r'$\gamma_a$',                 False),
-    ('Band_gamma_b',  r'$\gamma_b$',                 False),
-    ('Band_E0',       r'$E_0$ (MeV)',                True),
-    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True),
+    ('Band_log10_j0', r'$j_0$',                      True,  True,  None),
+    ('Band_gamma_a',  r'$\gamma_a$',                 False, False, 0.25),
+    ('Band_gamma_b',  r'$\gamma_b$',                 False, False, 0.5),
+    ('Band_E0',       r'$E_0$ (MeV)',                True,  False, None),
+    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True,  False, None),
 ]
 
 
-def compute_global_bins(df_full, params, bins=20):
-    """Precompute shared bin edges for each parameter across the entire df_fits catalog."""
+# Computes snapped bin edges for log-scaled, fixed-width linear, or default linear axes
+def compute_bin_edges(vals, is_log, bin_width=None, bins=20, bins_per_decade=4):
+    if is_log:
+        # Snap bounds to log_step so powers of 10 fall on bin edges without padding empty decades
+        log_step = 1.0 / bins_per_decade
+        log_min = np.floor(np.log10(vals.min()) / log_step) * log_step
+        log_max = np.ceil(np.log10(vals.max()) / log_step) * log_step
+        if log_max == log_min:
+            log_max = log_min + log_step
+        # Half-step buffer prevents floating-point overshoot past log_max
+        return 10.0 ** np.arange(log_min, log_max + log_step / 2, log_step)
+
+    if bin_width is not None:
+        # Snap linear bounds to exact multiples of bin_width
+        low = np.floor(vals.min() / bin_width) * bin_width
+        high = np.ceil(vals.max() / bin_width) * bin_width
+        if high == low:
+            high = low + bin_width
+        return np.arange(low, high + bin_width / 2, bin_width)
+
+    vmin, vmax = vals.min(), vals.max()
+    if vmin == vmax:
+        vmin, vmax = vmin - 0.5, vmax + 0.5
+    return np.linspace(vmin, vmax, bins + 1)
+
+
+# Precomputes shared bin edges for each parameter across the entire df_fits catalog
+def compute_global_bins(df_full, params, bins=20, bins_per_decade=4):
     global_bins = {}
-    for col, _, is_log in params:
+    for col, _, is_log, from_log10, bin_width in params:
         vals = df_full[col].dropna()
+        if from_log10:
+            vals = 10.0 ** vals
         if is_log:
             vals = vals[vals > 0]
         if vals.empty:
             continue
 
-        vmin, vmax = vals.min(), vals.max()
-        if is_log:
-            if vmin == vmax:
-                vmin, vmax = vmin * 0.8, vmax * 1.2
-            global_bins[col] = np.logspace(np.log10(vmin), np.log10(vmax), bins + 1)
-        else:
-            if vmin == vmax:
-                vmin, vmax = vmin - 0.5, vmax + 0.5
-            global_bins[col] = np.linspace(vmin, vmax, bins + 1)
+        global_bins[col] = compute_bin_edges(
+            vals, is_log=is_log, bin_width=bin_width,
+            bins=bins, bins_per_decade=bins_per_decade
+        )
 
     return global_bins
 
 
-def plot_param_histograms(df_sub, params, model_name, save_path, title_suffix="", bins=20, global_bins=None):
+# Plots a grid of overlaid East/West histograms with shared global x-axis limits and median markers
+def plot_param_histograms(
+    df_sub, params, model_name, save_path,
+    title_suffix="", bins=20, bins_per_decade=4, y_pad=1.25, global_bins=None
+):
     n_params = len(params)
     ncols = 3
     nrows = int(np.ceil(n_params / ncols))
 
-    fig, axes = plt.subplots(nrows, ncols, figsize=(6 * ncols, 4.5 * nrows))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6 * ncols, 6.0 * nrows))
     axes = np.atleast_1d(axes).ravel()
 
-    for ax, (col, xlabel, is_log) in zip(axes, params):
+    for ax, (col, xlabel, is_log, from_log10, bin_width) in zip(axes, params):
         vals_east = df_sub.loc[df_sub['Orientation'] == 'East', col].dropna()
         vals_west = df_sub.loc[df_sub['Orientation'] == 'West', col].dropna()
 
+        # Convert log10-stored parameters (e.g., log10_j0) back to linear space for plotting
+        if from_log10:
+            vals_east = 10.0 ** vals_east
+            vals_west = 10.0 ** vals_west
+
+        # Exclude non-positive values before applying log scaling
         if is_log:
             vals_east = vals_east[vals_east > 0]
             vals_west = vals_west[vals_west > 0]
@@ -940,55 +1077,60 @@ def plot_param_histograms(df_sub, params, model_name, save_path, title_suffix=""
             ax.set_title(f"{xlabel} (No Data)")
             continue
 
+        # Use precomputed global bins if available, otherwise compute from this subset
         if global_bins is not None and col in global_bins:
             bin_edges = global_bins[col]
         else:
-            vmin, vmax = combined.min(), combined.max()
-            n_bins = min(bins, max(5, len(combined) // 2))
-            if is_log:
-                if vmin == vmax:
-                    vmin, vmax = vmin * 0.8, vmax * 1.2
-                bin_edges = np.logspace(np.log10(vmin), np.log10(vmax), n_bins + 1)
-            else:
-                if vmin == vmax:
-                    vmin, vmax = vmin - 0.5, vmax + 0.5
-                bin_edges = np.linspace(vmin, vmax, n_bins + 1)
+            bin_edges = compute_bin_edges(
+                combined, is_log=is_log, bin_width=bin_width,
+                bins=bins, bins_per_decade=bins_per_decade
+            )
 
         if is_log:
             ax.set_xscale('log')
+            ax.xaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
+            ax.xaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
 
+        # Draw overlaid histograms and dashed median reference lines
         for orient, vals in [('East', vals_east), ('West', vals_west)]:
             if vals.empty:
                 continue
             color = orient_colors[orient]
             med = vals.median()
+            med_str = f"{med:.2e}" if from_log10 else f"{med:.2f}"
+
             ax.hist(
                 vals, bins=bin_edges, alpha=0.5, color=color, edgecolor='black',
-                linewidth=0.8, label=f"{orient} (n={len(vals)}, med={med:.2f})"
+                linewidth=0.8, label=f"{orient} (n={len(vals)}, med={med_str})"
             )
             ax.axvline(med, color=color, linestyle='--', linewidth=1.8)
 
+        # Lock x-axis to shared global bounds and pad upper y-limit for legend headroom
         ax.set_xlim(bin_edges[0], bin_edges[-1])
+        _, ymax = ax.get_ylim()
+        ax.set_ylim(0, ymax * y_pad)
+
         ax.set_xlabel(xlabel)
         ax.set_ylabel('Count')
         ax.grid(True, linestyle='--', alpha=0.4)
-        ax.legend(fontsize=14)
+        ax.legend(loc='upper right', fontsize=13, framealpha=0.9)
 
+    # Hide unused grid panels when n_params is not a multiple of ncols
     for ax in axes[n_params:]:
         ax.set_visible(False)
 
     suffix_str = f" — {title_suffix}" if title_suffix else ""
-    fig.suptitle(f"{model_name} Fit Parameters{suffix_str} (East vs. West)", y=1.02)
+    fig.suptitle(f"{model_name} Fit Parameters{suffix_str} (East vs. West)", y=1.01)
     plt.tight_layout()
     fig.savefig(save_path, dpi=300, bbox_inches='tight')
     plt.close(fig)
 
 
 # Precompute global bin edges once from the full catalog
-er_global_bins = compute_global_bins(df_fits, er_params, bins=20)
-band_global_bins = compute_global_bins(df_fits, band_params, bins=20)
+er_global_bins = compute_global_bins(df_fits, er_params, bins=20, bins_per_decade=4)
+band_global_bins = compute_global_bins(df_fits, band_params, bins=20, bins_per_decade=4)
 
-# Loop through each NOAA S-Scale present in df_fits
+# Generate and save per-S-Scale histogram grids for each storm class present
 s_scale_order = ['Below S1', 'S1', 'S2', 'S3', 'S4', 'S5']
 
 for s_scale in s_scale_order:
@@ -1092,7 +1234,7 @@ for s_scale in s_scale_order:
         })
 
 df_ew_per_scale = pd.DataFrame(per_scale_rows)
-df_ew_per_scale.to_csv(BASE_DIR / f"East_West_Parameter_Stats_By_S_Scale_{mode_tag}.csv", index=False)
+df_ew_per_scale.to_csv(hist_dir / f"East_West_Parameter_Stats_By_S_Scale_{mode_tag}.csv", index=False)
 
 for s_scale in s_scale_order:
     df_out = df_ew_per_scale[df_ew_per_scale['S_Scale'] == s_scale]
@@ -1171,7 +1313,7 @@ for col, model, is_log in params_to_test:
     kw_rows.append(row)
 
 df_kw = pd.DataFrame(kw_rows)
-df_kw.to_csv(BASE_DIR / f"East_West_Anisotropy_KruskalWallis_S1_S4_{mode_tag}.csv", index=False)
+df_kw.to_csv(hist_dir / f"East_West_Anisotropy_KruskalWallis_S1_S4_{mode_tag}.csv", index=False)
 
 print(f"\n{'='*105}")
 print(f"Kruskal-Wallis Test Across S1–S4 on Paired East–West Offsets (mode={mode_tag})")
@@ -1253,7 +1395,7 @@ for orient in ['East', 'West']:
         orient_scale_rows.append(row)
 
 df_orient_scale = pd.DataFrame(orient_scale_rows)
-df_orient_scale.to_csv(BASE_DIR / f"East_West_Coefficients_vs_S_Scale_{mode_tag}.csv", index=False)
+df_orient_scale.to_csv(hist_dir / f"East_West_Coefficients_vs_S_Scale_{mode_tag}.csv", index=False)
 
 for orient in ['East', 'West']:
     df_out = df_orient_scale[df_orient_scale['Orientation'] == orient].drop(columns=['Orientation'])
@@ -1264,9 +1406,6 @@ for orient in ['East', 'West']:
 
 
 #%% Side-by-Side Boxplots with Paired Wilcoxon Significance Annotations (S1–S4)
-from matplotlib.patches import Patch
-from scipy.stats import wilcoxon
-
 box_dir = BASE_DIR / "Stat_Plots"
 box_dir.mkdir(parents=True, exist_ok=True)
 
