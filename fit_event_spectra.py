@@ -22,13 +22,13 @@ plt.rcParams.update({
     'legend.markerscale': 1.0
 })
 
-BASE_DIR = Path(r"C:\Users\Will\Box\SEP_Box\SGPS_data")
+BASE_DIR = Path(r"C:\Users\wzt0020\Box\SEP_Box\SGPS_data")
 
 # Import event peak data
 df_event_peaks = pd.read_parquet(BASE_DIR / "SEP_event_peaks_summary.parquet")
 
 # Import updated SEP event catalog
-catalog_path = Path(r"C:\Users\Will\Box\SEP_Box\SGPS_data\updated_sep_catalog.csv")
+catalog_path = Path(r"C:\Users\wzt0020\Box\SEP_Box\SGPS_data\updated_sep_catalog.csv")
 sep_catalog = pd.read_csv(catalog_path, encoding='utf-8-sig')
 sep_catalog.columns = sep_catalog.columns.str.strip()
 
@@ -357,6 +357,127 @@ print(s_scale_table.to_string())
 # Optional: save both tables
 df_fit_summary.to_csv(BASE_DIR / f"Fit_Performance_Summary_{mode_tag}.csv")
 s_scale_table.to_csv(BASE_DIR / f"Event_Counts_By_S_Scale_{mode_tag}.csv")
+
+#%% Plot ER and Band Fit Parameter Histograms (Absolute Peak, East vs. West)
+# Output directory and consistent orientation color palette
+hist_dir = BASE_DIR / "Stat_Plots"
+hist_dir.mkdir(parents=True, exist_ok=True)
+orient_colors = {'East': '#1f77b4', 'West': '#ff7f0e'}
+
+# Parameter specs: (column_name, x_label, is_log_axis, convert_from_log10, linear_bin_width)
+er_params = [
+    ('ER_log10_j0', r'$j_0$',       True,  True,  None),
+    ('ER_gamma',    r'$\gamma$',    False, False, 0.25),
+    ('ER_E0',       r'$E_0$ (MeV)', True,  False, None),
+]
+
+band_params = [
+    ('Band_log10_j0', r'$j_0$',                      True,  True,  None),
+    ('Band_gamma_a',  r'$\gamma_a$',                 False, False, 0.25),
+    ('Band_gamma_b',  r'$\gamma_b$',                 False, False, 0.5),
+    ('Band_E0',       r'$E_0$ (MeV)',                True,  False, None),
+    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True,  False, None),
+]
+
+
+# Plots a grid of overlaid East/West histograms with shared bin edges and median markers
+def plot_param_histograms(
+    df_sub, params, model_name, save_path, bins=20, bins_per_decade=4, y_pad=1.25
+):
+    n_params = len(params)
+    ncols = 3
+    nrows = int(np.ceil(n_params / ncols))
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6 * ncols, 6.0 * nrows))
+    axes = np.atleast_1d(axes).ravel()
+
+    for ax, (col, xlabel, is_log, from_log10, bin_width) in zip(axes, params):
+        vals_east = df_sub.loc[df_sub['Orientation'] == 'East', col].dropna()
+        vals_west = df_sub.loc[df_sub['Orientation'] == 'West', col].dropna()
+
+        # Convert log10-stored parameters (e.g., log10_j0) back to linear space for plotting
+        if from_log10:
+            vals_east = 10.0 ** vals_east
+            vals_west = 10.0 ** vals_west
+
+        # Exclude non-positive values before applying log scaling
+        if is_log:
+            vals_east = vals_east[vals_east > 0]
+            vals_west = vals_west[vals_west > 0]
+
+        combined = pd.concat([vals_east, vals_west])
+        if combined.empty:
+            ax.set_title(f"{xlabel} (No Data)")
+            continue
+
+        # Compute shared bin edges so East and West bars align cleanly
+        if is_log:
+            # Snap bounds to log_step so powers of 10 fall on bin edges without padding empty decades
+            log_step = 1.0 / bins_per_decade
+            log_min = np.floor(np.log10(combined.min()) / log_step) * log_step
+            log_max = np.ceil(np.log10(combined.max()) / log_step) * log_step
+            if log_max == log_min:
+                log_max = log_min + log_step
+
+            # Half-step buffer prevents floating-point overshoot past log_max
+            bin_edges = 10.0 ** np.arange(log_min, log_max + log_step / 2, log_step)
+            ax.set_xscale('log')
+            ax.xaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
+            ax.xaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
+        elif bin_width is not None:
+            # Snap linear bounds to exact multiples of bin_width
+            low = np.floor(combined.min() / bin_width) * bin_width
+            high = np.ceil(combined.max() / bin_width) * bin_width
+            if high == low:
+                high = low + bin_width
+            bin_edges = np.arange(low, high + bin_width / 2, bin_width)
+        else:
+            bin_edges = np.linspace(combined.min(), combined.max(), bins + 1)
+
+        # Draw overlaid histograms and dashed median reference lines
+        for orient, vals in [('East', vals_east), ('West', vals_west)]:
+            if vals.empty:
+                continue
+            color = orient_colors[orient]
+            med = vals.median()
+            med_str = f"{med:.2e}" if from_log10 else f"{med:.2f}"
+
+            ax.hist(
+                vals, bins=bin_edges, alpha=0.5, color=color, edgecolor='black',
+                linewidth=0.8, label=f"{orient} (n={len(vals)}, med={med_str})"
+            )
+            ax.axvline(med, color=color, linestyle='--', linewidth=1.8)
+
+        # Pad upper y-limit so the legend sits in open headroom above the tallest bar
+        _, ymax = ax.get_ylim()
+        ax.set_ylim(0, ymax * y_pad)
+
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel('Count')
+        ax.grid(True, linestyle='--', alpha=0.4)
+        ax.legend(loc='upper right', fontsize=13, framealpha=0.9)
+
+    # Hide unused grid panels when n_params is not a multiple of ncols
+    for ax in axes[n_params:]:
+        ax.set_visible(False)
+
+    fig.suptitle(f"{model_name} Fit Parameters — Absolute Peak (East vs. West)", y=1.01)
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+
+# Generate and save histogram grids for both spectral models
+plot_param_histograms(
+    df_fits, er_params, 'Ellison-Ramaty',
+    hist_dir / f"ER_Parameters_TotalMaxFlux_Hist_{mode_tag}.png"
+)
+plot_param_histograms(
+    df_fits, band_params, 'Band',
+    hist_dir / f"Band_Parameters_TotalMaxFlux_Hist_{mode_tag}.png"
+)
+
+print(f"Saved parameter histograms to {hist_dir}")
 
 #%% Plot All Absolute Max Energy Spectra with Fits (Color = East/West, Shape = Satellite)
 PLOT_BOOL = False
@@ -852,131 +973,194 @@ for col, model, is_log in params_to_test:
     })
 
 df_ew_stats = pd.DataFrame(stat_rows)
-df_ew_stats.to_csv(corr_dir / f"East_West_Parameter_Stats_{mode_tag}.csv", index=False)
 
+# Per-model Bonferroni adjustment (m = number of tested parameters per model)
+m_per_model = df_ew_stats.groupby('Model')['Wilcoxon_p'].transform('count')
+df_ew_stats['Wilcoxon_p_adj'] = (df_ew_stats['Wilcoxon_p'] * m_per_model).clip(upper=1.0)
+df_ew_stats['Sig_Adj_05'] = df_ew_stats['Wilcoxon_p_adj'] < 0.05
+
+# Reorder columns so raw and adjusted p-values sit side by side
+col_order = [
+    'Model', 'Parameter', 'Scale', 'N_Pairs', 'East_Med', 'West_Med',
+    'Med_W_vs_E', 'Wilcoxon_p', 'Wilcoxon_p_adj', 'Sig_Adj_05', 'MWU_p_Unpaired'
+]
+df_ew_stats = df_ew_stats[col_order]
+
+df_ew_stats.to_csv(corr_dir / f"East_West_Parameter_Stats_{mode_tag}.csv", index=False)
 print(df_ew_stats.to_string(index=False, float_format=lambda x: f"{x:.4g}"))
 
 
-#%% Plot ER and Band Fit Parameter Histograms (Absolute Peak, East vs. West)
-# Output directory and consistent orientation color palette
-hist_dir = BASE_DIR / "Stat_Plots"
-hist_dir.mkdir(parents=True, exist_ok=True)
+#%% Plot Overall East vs. West Fit Parameter Boxplots (All Events Pooled)
+box_dir = BASE_DIR / "Stat_Plots"
+box_dir.mkdir(parents=True, exist_ok=True)
+
 orient_colors = {'East': '#1f77b4', 'West': '#ff7f0e'}
 
-# Parameter specs: (column_name, x_label, is_log_axis, convert_from_log10, linear_bin_width)
+# Tuple format: (column_name, ylabel, is_log_axis, convert_from_log10)
 er_params = [
-    ('ER_log10_j0', r'$j_0$',       True,  True,  None),
-    ('ER_gamma',    r'$\gamma$',    False, False, 0.25),
-    ('ER_E0',       r'$E_0$ (MeV)', True,  False, None),
+    ('ER_log10_j0', r'$j_0$',       True,  True),
+    ('ER_gamma',    r'$\gamma$',    False, False),
+    ('ER_E0',       r'$E_0$ (MeV)', True,  False),
 ]
 
 band_params = [
-    ('Band_log10_j0', r'$j_0$',                      True,  True,  None),
-    ('Band_gamma_a',  r'$\gamma_a$',                 False, False, 0.25),
-    ('Band_gamma_b',  r'$\gamma_b$',                 False, False, 0.5),
-    ('Band_E0',       r'$E_0$ (MeV)',                True,  False, None),
-    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True,  False, None),
+    ('Band_log10_j0', r'$j_0$',                      True,  True),
+    ('Band_gamma_a',  r'$\gamma_a$',                 False, False),
+    ('Band_gamma_b',  r'$\gamma_b$',                 False, False),
+    ('Band_E0',       r'$E_0$ (MeV)',                True,  False),
+    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True,  False),
 ]
 
 
-# Plots a grid of overlaid East/West histograms with shared bin edges and median markers
-def plot_param_histograms(
-    df_sub, params, model_name, save_path, bins=20, bins_per_decade=4, y_pad=1.25
-):
+# Plots side-by-side East vs. West boxplots for all events with paired Wilcoxon brackets
+def plot_ew_overall_boxplots(df_sub, params, model_name, save_path, bonferroni=True):
     n_params = len(params)
     ncols = 3
     nrows = int(np.ceil(n_params / ncols))
 
-    fig, axes = plt.subplots(nrows, ncols, figsize=(6 * ncols, 6.0 * nrows))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(5.5 * ncols, 5.5 * nrows))
     axes = np.atleast_1d(axes).ravel()
 
-    for ax, (col, xlabel, is_log, from_log10, bin_width) in zip(axes, params):
-        vals_east = df_sub.loc[df_sub['Orientation'] == 'East', col].dropna()
-        vals_west = df_sub.loc[df_sub['Orientation'] == 'West', col].dropna()
+    rng = np.random.default_rng(42)
+    positions = {'East': 0, 'West': 1}
+    box_width = 0.45
+    m_tests = n_params if bonferroni else 1
 
-        # Convert log10-stored parameters (e.g., log10_j0) back to linear space for plotting
-        if from_log10:
-            vals_east = 10.0 ** vals_east
-            vals_west = 10.0 ** vals_west
+    for ax, (col, ylabel, is_log, from_log10) in zip(axes, params):
+        pair_max_vals = []
+        xtick_labels = []
 
-        # Exclude non-positive values before applying log scaling
-        if is_log:
-            vals_east = vals_east[vals_east > 0]
-            vals_west = vals_west[vals_west > 0]
+        # Draw East and West boxplots with overlaid jittered points
+        for orient in ['East', 'West']:
+            vals = df_sub.loc[df_sub['Orientation'] == orient, col].dropna()
+            if from_log10:
+                vals = 10.0 ** vals
+            if is_log:
+                vals = vals[vals > 0]
+            vals = vals.to_numpy(dtype=float)
 
-        combined = pd.concat([vals_east, vals_west])
-        if combined.empty:
-            ax.set_title(f"{xlabel} (No Data)")
-            continue
-
-        # Compute shared bin edges so East and West bars align cleanly
-        if is_log:
-            # Snap bounds to log_step so powers of 10 fall on bin edges without padding empty decades
-            log_step = 1.0 / bins_per_decade
-            log_min = np.floor(np.log10(combined.min()) / log_step) * log_step
-            log_max = np.ceil(np.log10(combined.max()) / log_step) * log_step
-            if log_max == log_min:
-                log_max = log_min + log_step
-
-            # Half-step buffer prevents floating-point overshoot past log_max
-            bin_edges = 10.0 ** np.arange(log_min, log_max + log_step / 2, log_step)
-            ax.set_xscale('log')
-            ax.xaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
-            ax.xaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
-        elif bin_width is not None:
-            # Snap linear bounds to exact multiples of bin_width
-            low = np.floor(combined.min() / bin_width) * bin_width
-            high = np.ceil(combined.max() / bin_width) * bin_width
-            if high == low:
-                high = low + bin_width
-            bin_edges = np.arange(low, high + bin_width / 2, bin_width)
-        else:
-            bin_edges = np.linspace(combined.min(), combined.max(), bins + 1)
-
-        # Draw overlaid histograms and dashed median reference lines
-        for orient, vals in [('East', vals_east), ('West', vals_west)]:
-            if vals.empty:
+            xtick_labels.append(f"{orient}")
+            if len(vals) == 0:
                 continue
+
+            pair_max_vals.append(np.max(vals))
+            pos = positions[orient]
             color = orient_colors[orient]
-            med = vals.median()
-            med_str = f"{med:.2e}" if from_log10 else f"{med:.2f}"
 
-            ax.hist(
-                vals, bins=bin_edges, alpha=0.5, color=color, edgecolor='black',
-                linewidth=0.8, label=f"{orient} (n={len(vals)}, med={med_str})"
+            ax.boxplot(
+                [vals],
+                positions=[pos],
+                widths=box_width,
+                patch_artist=True,
+                showfliers=False,
+                boxprops=dict(facecolor=color, edgecolor='black', alpha=0.55, linewidth=1.2),
+                medianprops=dict(color='black', linewidth=2.0),
+                whiskerprops=dict(color='black', linewidth=1.2),
+                capprops=dict(color='black', linewidth=1.2),
+                zorder=3
             )
-            ax.axvline(med, color=color, linestyle='--', linewidth=1.8)
 
-        # Pad upper y-limit so the legend sits in open headroom above the tallest bar
-        _, ymax = ax.get_ylim()
-        ax.set_ylim(0, ymax * y_pad)
+            jitter = rng.uniform(-0.10, 0.10, size=len(vals))
+            ax.scatter(
+                np.full(len(vals), pos) + jitter,
+                vals,
+                color=color, edgecolor='black', linewidth=0.6,
+                s=35, alpha=0.8, zorder=4
+            )
 
-        ax.set_xlabel(xlabel)
-        ax.set_ylabel('Count')
-        ax.grid(True, linestyle='--', alpha=0.4)
-        ax.legend(loc='upper right', fontsize=13, framealpha=0.9)
+        # Paired Wilcoxon signed-rank test on simultaneous (Event, Satellite) fits
+        stars = ""
+        p_adj = np.nan
+        piv = df_sub.pivot_table(
+            index=['Event', 'Satellite'],
+            columns='Orientation',
+            values=col,
+            aggfunc='first'
+        )
+        if {'East', 'West'}.issubset(piv.columns) and pair_max_vals:
+            paired = piv[['East', 'West']].dropna()
+            if from_log10:
+                # Column is already log10(j0), so West - East equals log10(j0_W / j0_E)
+                diff = paired['West'] - paired['East']
+            elif is_log:
+                paired = paired[(paired['East'] > 0) & (paired['West'] > 0)]
+                diff = np.log10(paired['West'] / paired['East'])
+            else:
+                diff = paired['West'] - paired['East']
+
+            if len(paired) >= 5 and not np.allclose(diff, 0):
+                _, raw_p = wilcoxon(diff, alternative='two-sided')
+                p_adj = min(raw_p * m_tests, 1.0)
+                stars = p_to_stars(p_adj)
+
+        if is_log:
+            ax.set_yscale('log')
+            ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
+            ax.yaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
+
+        # Draw significance bracket and stars after autoscale sets the y-limits
+        ymin, ymax = ax.get_ylim()
+        if stars and pair_max_vals:
+            pair_top = max(pair_max_vals)
+            x1, x2 = positions['East'], positions['West']
+
+            if is_log:
+                log_span = np.log10(ymax) - np.log10(ymin)
+                y_base = pair_top * (10 ** (0.04 * log_span))
+                y_tip = y_base * (10 ** (0.03 * log_span))
+                y_txt = y_tip * (10 ** (0.01 * log_span))
+                new_ymax = max(ymax, y_txt * (10 ** (0.10 * log_span)))
+            else:
+                y_span = ymax - ymin
+                y_base = pair_top + 0.04 * y_span
+                y_tip = y_base + 0.03 * y_span
+                y_txt = y_tip + 0.01 * y_span
+                new_ymax = max(ymax, y_txt + 0.10 * y_span)
+
+            ax.plot([x1, x1, x2, x2], [y_base, y_tip, y_tip, y_base],
+                    color='black', linewidth=1.3, zorder=5)
+            ax.text(0.5, y_txt, stars, ha='center', va='bottom',
+                    fontsize=FONT_SIZE - 3, fontweight='bold', color='black', zorder=6)
+            ax.set_ylim(ymin, new_ymax)
+
+        ax.set_xticks([0, 1])
+        ax.set_xticklabels(xtick_labels, fontsize=FONT_SIZE - 3)
+        ax.set_xlim(-0.55, 1.55)
+        ax.set_ylabel(ylabel)
+        ax.grid(True, axis='y', linestyle='--', alpha=0.4)
 
     # Hide unused grid panels when n_params is not a multiple of ncols
     for ax in axes[n_params:]:
         ax.set_visible(False)
 
-    fig.suptitle(f"{model_name} Fit Parameters — Absolute Peak (East vs. West)", y=1.01)
-    plt.tight_layout()
+    fig.suptitle(
+        f"{model_name} Fit Coefficients — East vs. West (All Events, mode={mode_tag})",
+        fontweight='bold', y=0.98
+    )
+    corr_note = f"Bonferroni m={n_params}" if bonferroni else "uncorrected"
+    p_sym = r"$p_{\mathrm{adj}}$" if bonferroni else r"$p$"
+    fig.text(
+        0.5, -0.01,
+        f"* {p_sym} < 0.05   |   ** {p_sym} < 0.01   |   *** {p_sym} < 0.001  (Paired Wilcoxon n={len(paired)}, {corr_note})",
+        ha='center', fontsize=FONT_SIZE - 5, color='dimgray'
+    )
+
+    plt.tight_layout(rect=[0, 0.02, 1, 0.98])
     fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.show()
     plt.close(fig)
 
 
-# Generate and save histogram grids for both spectral models
-plot_param_histograms(
+plot_ew_overall_boxplots(
     df_fits, er_params, 'Ellison-Ramaty',
-    hist_dir / f"ER_Parameters_TotalMaxFlux_Hist_{mode_tag}.png"
+    box_dir / f"ER_Coefficients_Overall_EW_Boxplot_{mode_tag}.png"
 )
-plot_param_histograms(
+plot_ew_overall_boxplots(
     df_fits, band_params, 'Band',
-    hist_dir / f"Band_Parameters_TotalMaxFlux_Hist_{mode_tag}.png"
+    box_dir / f"Band_Coefficients_Overall_EW_Boxplot_{mode_tag}.png"
 )
 
-print(f"Saved parameter histograms to {hist_dir}")
+print(f"Saved overall East vs. West boxplots to {box_dir}")
 
 #%% Plot ER and Band Fit Parameter Histograms by NOAA S-Scale (Shared Global X-Axis)
 # Output directory and consistent orientation color palette
@@ -1246,6 +1430,231 @@ for s_scale in s_scale_order:
     print(f"{'='*90}")
     print(df_out.drop(columns=['S_Scale']).to_string(index=False, float_format=lambda x: f"{x:.4g}"))
 
+#%% Side-by-Side Boxplots with Whole-Figure Bonferroni Wilcoxon Annotations (S1–S4)
+box_dir = BASE_DIR / "Stat_Plots"
+box_dir.mkdir(parents=True, exist_ok=True)
+
+orient_colors = {'East': '#1f77b4', 'West': '#ff7f0e'}
+target_scales = ['S1', 'S2', 'S3', 'S4']
+
+# Tuple format: (column_name, ylabel, is_log_axis, convert_from_log10)
+er_params = [
+    ('ER_log10_j0', r'$j_0$',       True,  True),
+    ('ER_gamma',    r'$\gamma$',    False, False),
+    ('ER_E0',       r'$E_0$ (MeV)', True,  False),
+]
+
+band_params = [
+    ('Band_log10_j0', r'$j_0$',                      True,  True),
+    ('Band_gamma_a',  r'$\gamma_a$',                 False, False),
+    ('Band_gamma_b',  r'$\gamma_b$',                 False, False),
+    ('Band_E0',       r'$E_0$ (MeV)',                True,  False),
+    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True,  False),
+]
+
+
+# Plots side-by-side East vs. West boxplots across S1–S4 with whole-figure Bonferroni brackets
+def plot_s_scale_boxplots(df_sub, params, model_name, save_path, bonferroni=True, min_n=5):
+    n_params = len(params)
+    ncols = 3
+    nrows = int(np.ceil(n_params / ncols))
+
+    # Constrained layout uses fixed physical padding (inches) instead of figure-fraction offsets
+    fig_height = 5.5 * nrows + 1.5
+    fig = plt.figure(figsize=(7 * ncols, fig_height), layout='constrained')
+    fig.get_layout_engine().set(h_pad=0.15, w_pad=0.15)
+    fig.suptitle(
+        f"{model_name} Fit Coefficients Across NOAA S-Scales (mode={mode_tag})",
+        fontweight='bold'
+    )
+
+    subfig = fig.subfigures(1, 1)
+    axes = subfig.subplots(nrows, ncols)
+    axes = np.atleast_1d(axes).ravel()
+
+    df_s14 = df_sub[df_sub['S_Scale'].isin(target_scales)].copy()
+    rng = np.random.default_rng(42)
+
+    offsets = {'East': -0.18, 'West': 0.18}
+    box_width = 0.32
+
+    xtick_labels = [
+        f"{sc}\n(n={df_s14.loc[df_s14['S_Scale'] == sc, 'Event'].nunique()})"
+        for sc in target_scales
+    ]
+
+    # Pass 1: Draw boxplots, scatter overlays, and collect all raw Wilcoxon p-values across panels
+    panel_tests = []        # Store (ax, is_log, [(x_idx, pair_top, raw_p), ...])
+    tested_scales_all = set()
+
+    for ax, (col, ylabel, is_log, from_log10) in zip(axes, params):
+        tested_pairs = []
+
+        for i, sc in enumerate(target_scales):
+            df_sc = df_s14[df_s14['S_Scale'] == sc]
+            pair_max_vals = []
+
+            # Draw East and West boxplots with overlaid jittered points
+            for orient in ['East', 'West']:
+                vals = df_sc.loc[df_sc['Orientation'] == orient, col].dropna()
+                if from_log10:
+                    vals = 10.0 ** vals
+                if is_log:
+                    vals = vals[vals > 0]
+                vals = vals.to_numpy(dtype=float)
+
+                if len(vals) == 0:
+                    continue
+
+                pair_max_vals.append(np.max(vals))
+                pos = i + offsets[orient]
+                color = orient_colors[orient]
+
+                ax.boxplot(
+                    [vals],
+                    positions=[pos],
+                    widths=box_width,
+                    patch_artist=True,
+                    showfliers=False,
+                    boxprops=dict(facecolor=color, edgecolor='black', alpha=0.55, linewidth=1.2),
+                    medianprops=dict(color='black', linewidth=2.0),
+                    whiskerprops=dict(color='black', linewidth=1.2),
+                    capprops=dict(color='black', linewidth=1.2),
+                    zorder=3
+                )
+
+                jitter = rng.uniform(-0.07, 0.07, size=len(vals))
+                ax.scatter(
+                    np.full(len(vals), pos) + jitter,
+                    vals,
+                    color=color, edgecolor='black', linewidth=0.6,
+                    s=35, alpha=0.8, zorder=4
+                )
+
+            # Paired Wilcoxon signed-rank test on simultaneous (Event, Satellite) fits
+            piv = df_sc.pivot_table(
+                index=['Event', 'Satellite'],
+                columns='Orientation',
+                values=col,
+                aggfunc='first'
+            )
+            if {'East', 'West'}.issubset(piv.columns) and pair_max_vals:
+                paired = piv[['East', 'West']].dropna()
+                if from_log10:
+                    # Column is already log10(j0), so West - East equals log10(j0_W / j0_E)
+                    diff = paired['West'] - paired['East']
+                elif is_log:
+                    paired = paired[(paired['East'] > 0) & (paired['West'] > 0)]
+                    diff = np.log10(paired['West'] / paired['East'])
+                else:
+                    diff = paired['West'] - paired['East']
+
+                if len(paired) >= min_n and not np.allclose(diff, 0):
+                    _, raw_p = wilcoxon(diff, alternative='two-sided')
+                    tested_pairs.append((i, max(pair_max_vals), raw_p))
+                    tested_scales_all.add(sc)
+
+        if is_log:
+            ax.set_yscale('log')
+            ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
+            ax.yaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
+
+        ax.set_xticks(range(len(target_scales)))
+        ax.set_xticklabels(xtick_labels, fontsize=FONT_SIZE - 3)
+        ax.set_xlim(-0.55, len(target_scales) - 0.45)
+        ax.set_ylabel(ylabel)
+        ax.grid(True, axis='y', linestyle='--', alpha=0.4)
+
+        panel_tests.append((ax, is_log, tested_pairs))
+
+    # Pass 2: Apply whole-figure Bonferroni correction and draw significance brackets
+    total_tests = sum(len(tp) for _, _, tp in panel_tests)
+    m_tests = total_tests if bonferroni else 1
+
+    for ax, is_log, tested_pairs in panel_tests:
+        sig_annotations = []
+        for x_idx, pair_top, raw_p in tested_pairs:
+            p_adj = min(raw_p * m_tests, 1.0)
+            stars = p_to_stars(p_adj)
+            if stars:
+                sig_annotations.append((x_idx, pair_top, stars))
+
+        if not sig_annotations:
+            continue
+
+        ymin, ymax = ax.get_ylim()
+        max_annot_top = ymax
+
+        for x_idx, pair_top, stars in sig_annotations:
+            x1 = x_idx + offsets['East']
+            x2 = x_idx + offsets['West']
+
+            if is_log:
+                log_span = np.log10(ymax) - np.log10(ymin)
+                y_base = pair_top * (10 ** (0.04 * log_span))
+                y_tip = y_base * (10 ** (0.03 * log_span))
+                y_txt = y_tip * (10 ** (0.01 * log_span))
+                max_annot_top = max(max_annot_top, y_txt * (10 ** (0.10 * log_span)))
+            else:
+                y_span = ymax - ymin
+                y_base = pair_top + 0.04 * y_span
+                y_tip = y_base + 0.03 * y_span
+                y_txt = y_tip + 0.01 * y_span
+                max_annot_top = max(max_annot_top, y_txt + 0.10 * y_span)
+
+            ax.plot([x1, x1, x2, x2], [y_base, y_tip, y_tip, y_base],
+                    color='black', linewidth=1.3, zorder=5)
+            ax.text(x_idx, y_txt, stars, ha='center', va='bottom',
+                    fontsize=FONT_SIZE - 3, fontweight='bold', color='black', zorder=6)
+
+        ax.set_ylim(ymin, max_annot_top)
+
+    # Hide unused grid panels when n_params is not a multiple of ncols
+    for ax in axes[n_params:]:
+        ax.set_visible(False)
+
+    # Place legend, title, and footnote using constrained layout's automatic physical padding
+    legend_handles = [
+        Patch(facecolor=orient_colors['East'], edgecolor='black', alpha=0.6, label='East'),
+        Patch(facecolor=orient_colors['West'], edgecolor='black', alpha=0.6, label='West'),
+    ]
+    subfig.legend(
+        handles=legend_handles,
+        loc='outside upper center',
+        ncol=2,
+        frameon=True,
+        fontsize=FONT_SIZE - 2
+    )
+
+    tested_ordered = [sc for sc in target_scales if sc in tested_scales_all]
+    scales_str = ", ".join(tested_ordered) if tested_ordered else "none"
+    corr_note = (
+        f"Bonferroni m={total_tests} figure-wide; tested: {scales_str}"
+        if bonferroni else f"uncorrected; tested: {scales_str}"
+    )
+    p_sym = r"$p_{\mathrm{adj}}$" if bonferroni else r"$p$"
+    subfig.supxlabel(
+        f"* {p_sym} < 0.05   |   ** {p_sym} < 0.01   |   *** {p_sym} < 0.001  (Paired Wilcoxon, {corr_note}, n >= {min_n})",
+        fontsize=FONT_SIZE - 5,
+        color='dimgray'
+    )
+
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.show()
+    plt.close(fig)
+
+
+plot_s_scale_boxplots(
+    df_fits, er_params, 'Ellison-Ramaty',
+    box_dir / f"ER_Coefficients_By_S_Scale_Boxplot_{mode_tag}.png"
+)
+plot_s_scale_boxplots(
+    df_fits, band_params, 'Band',
+    box_dir / f"Band_Coefficients_By_S_Scale_Boxplot_{mode_tag}.png"
+)
+
+print(f"Saved annotated S-Scale boxplots to {box_dir}")
+
 #%% Kruskal-Wallis Test: Does East–West Anisotropy Scale with NOAA S-Scale (S1–S4)?
 params_to_test = [
     ('ER_log10_j0',   'Ellison-Ramaty', False),
@@ -1405,188 +1814,83 @@ for orient in ['East', 'West']:
     print(df_out.to_string(index=False, float_format=lambda x: f"{x:.4g}"))
 
 
-#%% Side-by-Side Boxplots with Paired Wilcoxon Significance Annotations (S1–S4)
-box_dir = BASE_DIR / "Stat_Plots"
-box_dir.mkdir(parents=True, exist_ok=True)
+#%% Summary Plot: Spearman Correlation (Parameter vs. Peak >10 MeV PFU) — East vs. West
+param_labels = {
+    'ER_log10_j0':   r'ER: $j_0$',
+    'ER_gamma':      r'ER: $\gamma$',
+    'ER_E0':         r'ER: $E_0$',
+    'Band_log10_j0': r'Band: $j_0$',
+    'Band_gamma_a':  r'Band: $\gamma_a$',
+    'Band_gamma_b':  r'Band: $\gamma_b$',
+    'Band_E0':       r'Band: $E_0$',
+    'Band_E_break':  r'Band: $E_{\mathrm{break}}$',
+}
 
-orient_colors = {'East': '#1f77b4', 'West': '#ff7f0e'}
-target_scales = ['S1', 'S2', 'S3', 'S4']
+param_order = list(param_labels.keys())
+y_pos = np.arange(len(param_order))
+bar_h = 0.36
+offsets = {'East': -bar_h / 2, 'West': bar_h / 2}
 
-er_params = [
-    ('ER_log10_j0', r'$\log_{10}(j_0)$', False),
-    ('ER_gamma',    r'$\gamma$',         False),
-    ('ER_E0',       r'$E_0$ (MeV)',      True),
-]
+fig, ax = plt.subplots(figsize=(9, 6.5), layout='constrained')
 
-band_params = [
-    ('Band_log10_j0', r'$\log_{10}(j_0)$',           False),
-    ('Band_gamma_a',  r'$\gamma_a$',                 False),
-    ('Band_gamma_b',  r'$\gamma_b$',                 False),
-    ('Band_E0',       r'$E_0$ (MeV)',                True),
-    ('Band_E_break',  r'$E_{\mathrm{break}}$ (MeV)', True),
-]
+for orient in ['East', 'West']:
+    df_o = df_orient_scale[df_orient_scale['Orientation'] == orient].set_index('Parameter')
+    rhos = [df_o.loc[p, 'Spearman_rho'] for p in param_order]
+    p_bonfs = [df_o.loc[p, 'Spearman_p_bonf'] for p in param_order]
+    sigs = [df_o.loc[p, 'Sig_Bonf_05'] for p in param_order]
 
+    # Plot bars: solid for Bonferroni-significant, faded for non-significant
+    for i, (rho, p_b, sig) in enumerate(zip(rhos, p_bonfs, sigs)):
+        y = y_pos[i] + offsets[orient]
+        alpha = 0.85 if sig else 0.28
+        edge = 'black' if sig else 'gray'
 
-def plot_s_scale_boxplots(df_sub, params, model_name, save_path):
-    n_params = len(params)
-    ncols = 3
-    nrows = int(np.ceil(n_params / ncols))
+        ax.barh(
+            y, rho, height=bar_h,
+            color=orient_colors[orient], edgecolor=edge,
+            alpha=alpha, linewidth=1.2, zorder=3
+        )
 
-    fig, axes = plt.subplots(nrows, ncols, figsize=(7 * ncols, 5.5 * nrows))
-    axes = np.atleast_1d(axes).ravel()
-
-    df_s14 = df_sub[df_sub['S_Scale'].isin(target_scales)].copy()
-    rng = np.random.default_rng(42)
-
-    offsets = {'East': -0.18, 'West': 0.18}
-    box_width = 0.32
-
-    xtick_labels = [
-        f"{sc}\n(n={df_s14.loc[df_s14['S_Scale'] == sc, 'Event'].nunique()})"
-        for sc in target_scales
-    ]
-
-    for ax, (col, ylabel, is_log) in zip(axes, params):
-        tested_pairs = []  # Store (x_idx, pair_top, raw_p) for Bonferroni adjustment
-
-        for i, sc in enumerate(target_scales):
-            df_sc = df_s14[df_s14['S_Scale'] == sc]
-            pair_max_vals = []
-
-            for orient in ['East', 'West']:
-                vals = df_sc.loc[df_sc['Orientation'] == orient, col].dropna()
-                if is_log:
-                    vals = vals[vals > 0]
-                vals = vals.to_numpy(dtype=float)
-
-                if len(vals) == 0:
-                    continue
-
-                pair_max_vals.append(np.max(vals))
-                pos = i + offsets[orient]
-                color = orient_colors[orient]
-
-                ax.boxplot(
-                    [vals],
-                    positions=[pos],
-                    widths=box_width,
-                    patch_artist=True,
-                    showfliers=False,
-                    boxprops=dict(facecolor=color, edgecolor='black', alpha=0.55, linewidth=1.2),
-                    medianprops=dict(color='black', linewidth=2.0),
-                    whiskerprops=dict(color='black', linewidth=1.2),
-                    capprops=dict(color='black', linewidth=1.2),
-                    zorder=3
-                )
-
-                jitter = rng.uniform(-0.07, 0.07, size=len(vals))
-                ax.scatter(
-                    np.full(len(vals), pos) + jitter,
-                    vals,
-                    color=color, edgecolor='black', linewidth=0.6,
-                    s=35, alpha=0.8, zorder=4
-                )
-
-            # Paired Wilcoxon test for this S-Scale
-            piv = df_sc.pivot_table(
-                index=['Event', 'Satellite'],
-                columns='Orientation',
-                values=col,
-                aggfunc='first'
+        # Annotate significant bars with stars
+        stars = p_to_stars(p_b)
+        if stars:
+            pad = 0.025 if rho >= 0 else -0.025
+            ha = 'left' if rho >= 0 else 'right'
+            ax.text(
+                rho + pad, y, stars,
+                va='center', ha=ha,
+                fontsize=FONT_SIZE - 3, fontweight='bold', color='black'
             )
-            if {'East', 'West'}.issubset(piv.columns) and pair_max_vals:
-                paired = piv[['East', 'West']].dropna()
-                if is_log:
-                    paired = paired[(paired['East'] > 0) & (paired['West'] > 0)]
-                    diff = np.log10(paired['West'] / paired['East'])
-                else:
-                    diff = paired['West'] - paired['East']
 
-                if len(paired) >= 5 and not np.allclose(diff, 0):
-                    _, p_val = wilcoxon(diff, alternative='two-sided')
-                    tested_pairs.append((i, max(pair_max_vals), p_val))
+# Divider between Ellison-Ramaty (top 3) and Band (bottom 5)
+ax.axhline(2.5, color='gray', linestyle='--', linewidth=1.1, alpha=0.7)
+ax.axvline(0, color='black', linewidth=1.2, zorder=4)
 
-        # Apply Bonferroni correction across tested S-Scale groups within this panel
-        m_tests = len(tested_pairs)
-        sig_annotations = []
-        for x_idx, pair_top, raw_p in tested_pairs:
-            p_adj = min(raw_p * m_tests, 1.0)
-            stars = p_to_stars(p_adj)
-            if stars:
-                sig_annotations.append((x_idx, pair_top, stars))
+ax.set_yticks(y_pos)
+ax.set_yticklabels([param_labels[p] for p in param_order], fontsize=FONT_SIZE - 2)
+ax.invert_yaxis()  # Put ER at the top, Band below
+ax.set_xlim(-0.85, 0.85)
+ax.set_xlabel(r'Spearman Rank Correlation ($\rho$) vs. Peak >10 MeV PFU', fontweight='bold')
+ax.grid(True, axis='x', linestyle='--', alpha=0.4, zorder=0)
 
-        if is_log:
-            ax.set_yscale('log')
+# Legend for East/West + significance opacity
+legend_handles = [
+    Patch(facecolor=orient_colors['East'], edgecolor='black', alpha=0.85, label='East (Sig.)'),
+    Patch(facecolor=orient_colors['West'], edgecolor='black', alpha=0.85, label='West (Sig.)'),
+    Patch(facecolor='lightgray', edgecolor='gray', alpha=0.35, label='Not Sig. ($p_{\\mathrm{bonf}} \\geq 0.05$)'),
+]
+ax.legend(handles=legend_handles, loc='lower right', frameon=True, fontsize=FONT_SIZE - 4)
 
-        # Draw brackets and stars after autoscale determines the axis range
-        ymin, ymax = ax.get_ylim()
-        if sig_annotations:
-            max_annot_top = ymax
-            for x_idx, pair_top, stars in sig_annotations:
-                x1 = x_idx + offsets['East']
-                x2 = x_idx + offsets['West']
-
-                if is_log:
-                    log_span = np.log10(ymax) - np.log10(ymin)
-                    y_base = pair_top * (10 ** (0.04 * log_span))
-                    y_tip = y_base * (10 ** (0.03 * log_span))
-                    y_txt = y_tip * (10 ** (0.01 * log_span))
-                    max_annot_top = max(max_annot_top, y_txt * (10 ** (0.08 * log_span)))
-                else:
-                    y_span = ymax - ymin
-                    y_base = pair_top + 0.04 * y_span
-                    y_tip = y_base + 0.03 * y_span
-                    y_txt = y_tip + 0.01 * y_span
-                    max_annot_top = max(max_annot_top, y_txt + 0.08 * y_span)
-
-                ax.plot([x1, x1, x2, x2], [y_base, y_tip, y_tip, y_base],
-                        color='black', linewidth=1.3, zorder=5)
-                ax.text(x_idx, y_txt, stars, ha='center', va='bottom',
-                        fontsize=FONT_SIZE - 3, fontweight='bold', color='black', zorder=6)
-
-            ax.set_ylim(ymin, max_annot_top)
-
-        ax.set_xticks(range(len(target_scales)))
-        ax.set_xticklabels(xtick_labels, fontsize=FONT_SIZE - 3)
-        ax.set_xlim(-0.55, len(target_scales) - 0.45)
-        ax.set_ylabel(ylabel, fontweight='bold')
-        ax.grid(True, axis='y', linestyle='--', alpha=0.4)
-
-    for ax in axes[n_params:]:
-        ax.set_visible(False)
-
-    legend_handles = [
-        Patch(facecolor=orient_colors['East'], edgecolor='black', alpha=0.6, label='East'),
-        Patch(facecolor=orient_colors['West'], edgecolor='black', alpha=0.6, label='West'),
-    ]
-    fig.legend(
-        handles=legend_handles, loc='upper center', bbox_to_anchor=(0.5, 0.96),
-        ncol=2, frameon=True, fontsize=FONT_SIZE - 2
-    )
-
-    fig.suptitle(
-        f"{model_name} Fit Coefficients Across NOAA S-Scales (mode={mode_tag})",
-        fontweight='bold', y=1.02
-    )
-    fig.text(
-        0.5, -0.01,
-        "* $p_{\\mathrm{adj}}$ < 0.05   |   ** $p_{\\mathrm{adj}}$ < 0.01   |   *** $p_{\\mathrm{adj}}$ < 0.001  (Paired Wilcoxon, Bonferroni-corrected per panel, n >= 5)",
-        ha='center', fontsize=FONT_SIZE - 5, color='dimgray'
-    )
-
-    plt.tight_layout(rect=[0, 0.02, 1, 0.91])
-    fig.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.show()
-    plt.close(fig)
-
-
-plot_s_scale_boxplots(
-    df_fits, er_params, 'Ellison-Ramaty',
-    box_dir / f"ER_Coefficients_By_S_Scale_Boxplot_{mode_tag}.png"
+fig.suptitle(
+    f"Spectral Parameter Scaling with Storm Intensity (mode={mode_tag})",
+    fontweight='bold'
 )
-plot_s_scale_boxplots(
-    df_fits, band_params, 'Band',
-    box_dir / f"Band_Coefficients_By_S_Scale_Boxplot_{mode_tag}.png"
+fig.supxlabel(
+    f"* $p_{{\\mathrm{{bonf}}}}$ < 0.05   |   ** $p_{{\\mathrm{{bonf}}}}$ < 0.01   |   *** $p_{{\\mathrm{{bonf}}}}$ < 0.001  (Spearman, Bonferroni m={m_tests} per orientation)",
+    fontsize=FONT_SIZE - 5, color='dimgray'
 )
 
-print(f"Saved annotated S-Scale boxplots to {box_dir}")
+save_path = box_dir / f"Spearman_Storm_Scaling_Summary_{mode_tag}.png"
+fig.savefig(save_path, dpi=300, bbox_inches='tight')
+plt.show()
+plt.close(fig)
