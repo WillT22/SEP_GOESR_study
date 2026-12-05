@@ -10,7 +10,7 @@ from matplotlib.ticker import LogLocator, LogFormatterMathtext
 from matplotlib.patches import Patch
 from scipy.stats import wilcoxon, mannwhitneyu, spearmanr, kruskal
 
-FONT_SIZE = 20
+FONT_SIZE = 22
 plt.rcParams.update({
     'font.size': FONT_SIZE,
     'axes.titlesize': FONT_SIZE + 2,
@@ -22,13 +22,13 @@ plt.rcParams.update({
     'legend.markerscale': 1.0
 })
 
-BASE_DIR = Path(r"C:\Users\wzt0020\Box\SEP_Box\SGPS_data")
+BASE_DIR = Path(r"C:\Users\Will\Box\SEP_Box\SGPS_data")
 
 # Import event peak data
 df_event_peaks = pd.read_parquet(BASE_DIR / "SEP_event_peaks_summary.parquet")
 
 # Import updated SEP event catalog
-catalog_path = Path(r"C:\Users\wzt0020\Box\SEP_Box\SGPS_data\updated_sep_catalog.csv")
+catalog_path = Path(r"C:\Users\Will\Box\SEP_Box\SGPS_data\updated_sep_catalog.csv")
 sep_catalog = pd.read_csv(catalog_path, encoding='utf-8-sig')
 sep_catalog.columns = sep_catalog.columns.str.strip()
 
@@ -774,6 +774,371 @@ if PLOT_BOOL:
     print("ALL ABSOLUTE PEAK SPECTRA PLOTS GENERATED AND SAVED SAFELY.")
     print(f"{'-'*50}")
 
+
+#%% Plot All Absolute Max Energy Spectra Combined (Color = East/West, Shape = Satellite, ER Fit Only)
+PLOT_ALL_COMBINED = True
+PLOT_BACKGROUND = True  # Set False to hide background points completely
+
+if PLOT_ALL_COMBINED:
+    stat_dir = BASE_DIR / "Stat_Plots"
+    stat_dir.mkdir(parents=True, exist_ok=True)
+
+    sat_markers = {
+        'GOES16': 'o',
+        'GOES17': 's',
+        'GOES18': '^',
+        'GOES19': 'D',
+    }
+    sat_size_offset = {
+        'GOES16': 0,
+        'GOES17': 0,
+        'GOES18': 1.5,
+        'GOES19': 0,
+    }
+    SGPS_CHANNELS = ['P1', 'P2A', 'P2B', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8A', 'P8B', 'P8C', 'P9', 'P10']
+
+    fits_lookup = df_fits.set_index(['Event', 'Satellite', 'Orientation'])
+    present_sats = sorted(df_event_peaks['Satellite'].unique())
+    n_events = df_event_peaks['Event'].nunique()
+
+    fig, ax = plt.subplots(figsize=(20, 9))
+
+    for event_name, df_event in df_event_peaks.groupby('Event'):
+        # A. Plot data points (Color = Orientation, Shape = Satellite)
+        for (sat, orientation), df_group in df_event.groupby(['Satellite', 'Orientation']):
+            df_group = df_group.sort_values('ChannelNum')
+            color = orient_colors.get(orientation, 'black')
+            marker = sat_markers.get(sat, 'o')
+            ms_boost = sat_size_offset.get(sat, 0)
+
+            is_bg = df_group['IsBackground'].fillna(False)
+            df_real = df_group[~is_bg]
+            df_bg = df_group[is_bg]
+
+            # Background: hollow gray markers pushed to the back
+            if PLOT_BACKGROUND and not df_bg.empty:
+                ax.plot(
+                    df_bg['ChannelNum'], df_bg['TotalMaxFlux'],
+                    linestyle='none', marker=marker, markersize=8 + ms_boost,
+                    markerfacecolor='none', markeredgecolor='gray', markeredgewidth=1.0,
+                    alpha=0.35, zorder=2
+                )
+
+            # Real signal: solid, high-opacity colored markers on top
+            if not df_real.empty:
+                ax.plot(
+                    df_real['ChannelNum'], df_real['TotalMaxFlux'],
+                    color=color, linestyle='none', marker=marker, markersize=12 + ms_boost,
+                    markerfacecolor=color, markeredgecolor='black', markeredgewidth=0.9,
+                    alpha=0.85, zorder=6
+                )
+
+        # B. Overlay Ellison-Ramaty fits only (Color = Orientation)
+        fit_group_cols = ['Orientation'] if GROUP_BY_ORIENTATION_ONLY else ['Satellite', 'Orientation']
+
+        for fkey, df_fgrp in df_event.groupby(fit_group_cols):
+            if GROUP_BY_ORIENTATION_ONLY:
+                orientation = fkey[0] if isinstance(fkey, tuple) else fkey
+                sat_key = 'ALL'
+            else:
+                sat_key, orientation = fkey
+
+            fit_color = orient_colors.get(orientation, 'black')
+            fit_key = (event_name, sat_key, orientation)
+            df_real_f = df_fgrp[~df_fgrp['IsBackground'].fillna(False)].dropna(subset=['EffectiveEnergy'])
+
+            if fit_key not in fits_lookup.index or df_real_f.empty:
+                continue
+
+            fit_row = fits_lookup.loc[fit_key]
+            if isinstance(fit_row, pd.DataFrame):
+                fit_row = fit_row.iloc[0]
+
+            if pd.notna(fit_row['ER_log10_j0']):
+                df_curve = (
+                    df_real_f.groupby('ChannelNum', as_index=False)['EffectiveEnergy']
+                    .mean()
+                    .sort_values('ChannelNum')
+                )
+                ch_pts = df_curve['ChannelNum'].to_numpy()
+                E_pts = df_curve['EffectiveEnergy'].to_numpy(dtype=float)
+
+                er_flux = ellison_ramaty(
+                    E_pts, fit_row['ER_log10_j0'], fit_row['ER_gamma'], fit_row['ER_E0']
+                )
+                ax.plot(
+                    ch_pts, er_flux,
+                    color=fit_color, linestyle='-', linewidth=2.2,
+                    alpha=0.55, zorder=4
+                )
+
+    # Global mean effective energy labels across all events
+    energy_labels = [
+        f"{df_event_peaks.loc[df_event_peaks['Channel'] == ch, 'EffectiveEnergy'].mean():.1f}"
+        if not df_event_peaks[df_event_peaks['Channel'] == ch].empty and 'EffectiveEnergy' in df_event_peaks.columns
+        else "-"
+        for ch in SGPS_CHANNELS
+    ]
+
+    ax.set_yscale('log')
+    ax.set_xlim(-0.5, len(SGPS_CHANNELS) - 0.5)
+    ax.set_xticks(range(len(SGPS_CHANNELS)))
+    ax.set_xticklabels(energy_labels, color='black')
+
+    for i, ch_name in enumerate(SGPS_CHANNELS):
+        ax.text(i, -0.072, ch_name, transform=ax.get_xaxis_transform(),
+                ha='center', va='top', color='dimgray')
+
+    ax.set_xlabel('Effective Energy (MeV)', fontweight='bold', labelpad=32)
+    ax.set_ylabel('Proton Flux (#/cm²/s/sr/MeV)', fontweight='bold', labelpad=10)
+    ax.set_title(
+        f"All Absolute (Total Max) Peak Energy Spectra — Ellison-Ramaty Fits\n"
+        f"({n_events} Events, mode={mode_tag})",
+        fontweight='bold', pad=15
+    )
+
+    ax.grid(True, which="major", ls="--", alpha=0.4)
+
+    # Legend: Orientation colors + Satellite markers + ER fit line
+    handles = [
+        Line2D([0], [0], marker='o', color='w', markerfacecolor=orient_colors['East'],
+               markeredgecolor='black', markersize=16, label='East'),
+        Line2D([0], [0], marker='o', color='w', markerfacecolor=orient_colors['West'],
+               markeredgecolor='black', markersize=16, label='West'),
+    ]
+    if PLOT_BACKGROUND:
+        handles.append(
+            Line2D([0], [0], marker='o', color='w', markerfacecolor='none',
+                   markeredgecolor='gray', markeredgewidth=1.4, markersize=16,
+                   alpha=0.8, label='Background')
+        )
+    handles.append(Line2D([0], [0], color='none', label=''))
+
+    for sat in present_sats:
+        handles.append(
+            Line2D([0], [0], marker=sat_markers.get(sat, 'o'), color='w',
+                   markerfacecolor='white', markeredgecolor='black',
+                   markeredgewidth=1.5, markersize=16 + sat_size_offset.get(sat, 0),
+                   label=sat)
+        )
+
+    handles.extend([
+        Line2D([0], [0], color='none', label=''),
+        Line2D([0], [0], color='black', linestyle='-', linewidth=4, label='ER Fit'),
+    ])
+
+    ax.legend(handles=handles, bbox_to_anchor=(1.02, 1), loc='upper left',
+              borderaxespad=0.)
+
+    plt.tight_layout()
+    save_path = stat_dir / f"All_Events_Absolute_Spectra_ER_{mode_tag}.png"
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.show()
+    plt.close(fig)
+
+    print(f"Saved combined ER spectra plot to {save_path}")
+
+
+#%% Plot All Absolute Max Energy Spectra Combined (Color = S-Scale, Linestyle = East/West, Shape = Satellite, ER Fit Only)
+PLOT_ALL_BY_SSCALE = True
+PLOT_BACKGROUND = True  # Set False to hide background points completely
+
+if PLOT_ALL_BY_SSCALE:
+    stat_dir = BASE_DIR / "Stat_Plots"
+    stat_dir.mkdir(parents=True, exist_ok=True)
+
+    s_scale_order = ['Below S1', 'S1', 'S2', 'S3', 'S4', 'S5', 'Unknown']
+    s_scale_colors = {
+        'Below S1': '#7f7f7f',  # Gray
+        'S1':       '#1f77b4',  # Blue
+        'S2':       '#2ca02c',  # Green
+        'S3':       '#ff7f0e',  # Orange
+        'S4':       '#d62728',  # Red
+        'S5':       '#7b2cbf',  # Purple
+        'Unknown':  '#bdbdbd',  # Light gray
+    }
+    orient_linestyles = {
+        'East': '-',
+        'West': '--',
+    }
+
+    sat_markers = {
+        'GOES16': 'o',
+        'GOES17': 's',
+        'GOES18': '^',
+        'GOES19': 'D',
+    }
+    sat_size_offset = {
+        'GOES16': 0,
+        'GOES17': 0,
+        'GOES18': 1.5,
+        'GOES19': 0,
+    }
+    SGPS_CHANNELS = ['P1', 'P2A', 'P2B', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8A', 'P8B', 'P8C', 'P9', 'P10']
+
+    fits_lookup = df_fits.set_index(['Event', 'Satellite', 'Orientation'])
+    event_scale_lookup = (
+        df_fits.drop_duplicates(subset='Event')
+        .set_index('Event')['S_Scale']
+        .to_dict()
+    )
+
+    present_sats = sorted(df_event_peaks['Satellite'].unique())
+    present_scales = [
+        sc for sc in s_scale_order
+        if sc in set(event_scale_lookup.values())
+    ]
+    n_events = df_event_peaks['Event'].nunique()
+
+    # Plot lower-severity storms first so rarer S3/S4 events render on top
+    scale_rank = {sc: idx for idx, sc in enumerate(s_scale_order)}
+    sorted_events = sorted(
+        df_event_peaks['Event'].unique(),
+        key=lambda ev: scale_rank.get(event_scale_lookup.get(ev, 'Unknown'), 99)
+    )
+
+    fig, ax = plt.subplots(figsize=(20, 9))
+
+    for event_name in sorted_events:
+        df_event = df_event_peaks[df_event_peaks['Event'] == event_name]
+        s_scale = event_scale_lookup.get(event_name, 'Unknown')
+        color = s_scale_colors.get(s_scale, 'black')
+
+        # A. Plot data points (Color = S-Scale, Shape = Satellite)
+        for (sat, orientation), df_group in df_event.groupby(['Satellite', 'Orientation']):
+            df_group = df_group.sort_values('ChannelNum')
+            marker = sat_markers.get(sat, 'o')
+            ms_boost = sat_size_offset.get(sat, 0)
+
+            is_bg = df_group['IsBackground'].fillna(False)
+            df_real = df_group[~is_bg]
+            df_bg = df_group[is_bg]
+
+            # Background: hollow gray markers pushed to the back
+            if PLOT_BACKGROUND and not df_bg.empty:
+                ax.plot(
+                    df_bg['ChannelNum'], df_bg['TotalMaxFlux'],
+                    linestyle='none', marker=marker, markersize=10 + ms_boost,
+                    markerfacecolor='none', markeredgecolor='gray', markeredgewidth=1.0,
+                    alpha=0.35, zorder=2
+                )
+
+            # Real signal: solid, high-opacity severity-colored markers on top
+            if not df_real.empty:
+                ax.plot(
+                    df_real['ChannelNum'], df_real['TotalMaxFlux'],
+                    color=color, linestyle='none', marker=marker, markersize=12 + ms_boost,
+                    markerfacecolor=color, markeredgecolor='black', markeredgewidth=0.9,
+                    alpha=0.85, zorder=6
+                )
+
+        # B. Overlay Ellison-Ramaty fits only (Color = S-Scale, Linestyle = Orientation)
+        fit_group_cols = ['Orientation'] if GROUP_BY_ORIENTATION_ONLY else ['Satellite', 'Orientation']
+
+        for fkey, df_fgrp in df_event.groupby(fit_group_cols):
+            if GROUP_BY_ORIENTATION_ONLY:
+                orientation = fkey[0] if isinstance(fkey, tuple) else fkey
+                sat_key = 'ALL'
+            else:
+                sat_key, orientation = fkey
+
+            fit_ls = orient_linestyles.get(orientation, '-')
+            fit_key = (event_name, sat_key, orientation)
+            df_real_f = df_fgrp[~df_fgrp['IsBackground'].fillna(False)].dropna(subset=['EffectiveEnergy'])
+
+            if fit_key not in fits_lookup.index or df_real_f.empty:
+                continue
+
+            fit_row = fits_lookup.loc[fit_key]
+            if isinstance(fit_row, pd.DataFrame):
+                fit_row = fit_row.iloc[0]
+
+            if pd.notna(fit_row['ER_log10_j0']):
+                df_curve = (
+                    df_real_f.groupby('ChannelNum', as_index=False)['EffectiveEnergy']
+                    .mean()
+                    .sort_values('ChannelNum')
+                )
+                ch_pts = df_curve['ChannelNum'].to_numpy()
+                E_pts = df_curve['EffectiveEnergy'].to_numpy(dtype=float)
+
+                er_flux = ellison_ramaty(
+                    E_pts, fit_row['ER_log10_j0'], fit_row['ER_gamma'], fit_row['ER_E0']
+                )
+                ax.plot(
+                    ch_pts, er_flux,
+                    color=color, linestyle=fit_ls, linewidth=2.2,
+                    alpha=0.60, zorder=4
+                )
+
+    # Global mean effective energy labels across all events
+    energy_labels = [
+        f"{df_event_peaks.loc[df_event_peaks['Channel'] == ch, 'EffectiveEnergy'].mean():.1f}"
+        if not df_event_peaks[df_event_peaks['Channel'] == ch].empty and 'EffectiveEnergy' in df_event_peaks.columns
+        else "-"
+        for ch in SGPS_CHANNELS
+    ]
+
+    ax.set_yscale('log')
+    ax.set_xlim(-0.5, len(SGPS_CHANNELS) - 0.5)
+    ax.set_xticks(range(len(SGPS_CHANNELS)))
+    ax.set_xticklabels(energy_labels, color='black')
+
+    for i, ch_name in enumerate(SGPS_CHANNELS):
+        ax.text(i, -0.072, ch_name, transform=ax.get_xaxis_transform(),
+                ha='center', va='top', color='dimgray')
+
+    ax.set_xlabel('Effective Energy (MeV)', fontweight='bold', labelpad=32)
+    ax.set_ylabel('Proton Flux (#/cm²/s/sr/MeV)', fontweight='bold', labelpad=10)
+    ax.set_title(
+        f"All Absolute (Total Max) Peak Energy Spectra by Storm Severity — Ellison-Ramaty Fits\n"
+        f"({n_events} Events, mode={mode_tag})",
+        fontweight='bold', pad=15
+    )
+
+    ax.grid(True, which="major", ls="--", alpha=0.4)
+
+    # Legend: S-Scale colors + Background + Satellite markers + East/West linestyles
+    handles = []
+    for sc in present_scales:
+        handles.append(
+            Line2D([0], [0], marker='o', color='w', markerfacecolor=s_scale_colors[sc],
+                   markeredgecolor='black', markersize=16, label=sc)
+        )
+    if PLOT_BACKGROUND:
+        handles.append(
+            Line2D([0], [0], marker='o', color='w', markerfacecolor='none',
+                   markeredgecolor='gray', markeredgewidth=1.4, markersize=16,
+                   alpha=0.8, label='Background')
+        )
+    handles.append(Line2D([0], [0], color='none', label=''))
+
+    for sat in present_sats:
+        handles.append(
+            Line2D([0], [0], marker=sat_markers.get(sat, 'o'), color='w',
+                   markerfacecolor='white', markeredgecolor='black',
+                   markeredgewidth=1.5, markersize=16 + sat_size_offset.get(sat, 0),
+                   label=sat)
+        )
+
+    handles.extend([
+        Line2D([0], [0], color='none', label=''),
+        Line2D([0], [0], color='black', linestyle=orient_linestyles['East'],
+               linewidth=4, label='East (ER Fit)'),
+        Line2D([0], [0], color='black', linestyle=orient_linestyles['West'],
+               linewidth=4, label='West (ER Fit)'),
+    ])
+
+    ax.legend(handles=handles, bbox_to_anchor=(1.02, 1), loc='upper left',
+              borderaxespad=0.)
+
+    plt.tight_layout()
+    save_path = stat_dir / f"All_Events_Absolute_Spectra_ER_By_S_Scale_{mode_tag}.png"
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.show()
+    plt.close(fig)
+
+    print(f"Saved severity-colored ER spectra plot to {save_path}")
 
 #%% 1. Parameter Covariance & Correlation Matrices (Catalog-Level)
 corr_dir = BASE_DIR / "Stat_Plots"
