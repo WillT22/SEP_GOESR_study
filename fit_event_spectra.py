@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.ticker import LogLocator, LogFormatterMathtext
 from matplotlib.patches import Patch
-from scipy.stats import wilcoxon, mannwhitneyu, spearmanr, kruskal
+from scipy.stats import wilcoxon, mannwhitneyu, spearmanr, binomtest, kruskal
 
 FONT_SIZE = 22
 plt.rcParams.update({
@@ -556,9 +556,381 @@ plot_param_histograms(
 
 print(f"Saved parameter histograms to {hist_dir}")
 
+#%% East vs. West Fit Quality Comparison (Paired Wilcoxon + Exact McNemar's Test)
+ew_gof_dir = BASE_DIR / "Stat_Plots"
+ew_gof_dir.mkdir(parents=True, exist_ok=True)
+
+# Metrics to test per model: (prefix, model_name)
+models_to_check = [
+    ('ER',   'Ellison-Ramaty'),
+    ('Band', 'Band'),
+    ('WG',   'Wang-Guo'),
+]
+
+# Continuous metrics: (suffix, label, is_log_ratio)
+gof_metrics = [
+    ('chi2_red', r'$\chi^2_{\mathrm{red}}$', True),
+    ('rmse',     'RMSE (log10 flux)',        True),
+    ('pval',     r'$\chi^2$ $p$-value',      False),
+]
+
+m_tests = len(gof_metrics)  # Bonferroni per model (m=3)
+ew_gof_rows = []
+
+for prefix, model_name in models_to_check:
+    for suffix, label, is_log in gof_metrics:
+        col = f"{prefix}_{suffix}"
+        piv = df_fits.pivot_table(
+            index=['Event', 'Satellite'],
+            columns='Orientation',
+            values=col,
+            aggfunc='first'
+        )
+
+        if {'East', 'West'}.issubset(piv.columns):
+            paired = piv[['East', 'West']].dropna()
+            if is_log:
+                paired = paired[(paired['East'] > 0) & (paired['West'] > 0)]
+        else:
+            paired = pd.DataFrame(columns=['East', 'West'])
+
+        n_pairs = len(paired)
+        wilcoxon_p = np.nan
+        med_delta = np.nan
+        pct_east_better = np.nan
+
+        if n_pairs >= 5:
+            if is_log:
+                diff = np.log10(paired['West'] / paired['East'])
+                med_delta = (paired['West'] / paired['East']).median()
+                # Lower chi2_red / rmse = better fit
+                pct_east_better = (paired['East'] < paired['West']).mean() * 100.0
+            else:
+                diff = paired['West'] - paired['East']
+                med_delta = diff.median()
+                # Higher p-value = better fit
+                pct_east_better = (paired['East'] > paired['West']).mean() * 100.0
+
+            if not np.allclose(diff, 0):
+                _, wilcoxon_p = wilcoxon(diff, alternative='two-sided')
+
+        wilcoxon_p_bonf = min(wilcoxon_p * m_tests, 1.0) if pd.notna(wilcoxon_p) else np.nan
+
+        ew_gof_rows.append({
+            'Model':            model_name,
+            'Metric':           col,
+            'Scale':            'Ratio (W/E)' if is_log else 'Diff (W-E)',
+            'N_Pairs':          n_pairs,
+            'East_Med':         paired['East'].median() if n_pairs > 0 else np.nan,
+            'West_Med':         paired['West'].median() if n_pairs > 0 else np.nan,
+            'Med_W_vs_E':       med_delta,
+            'Pct_East_Better':  pct_east_better,
+            'Wilcoxon_p':       wilcoxon_p,
+            'Wilcoxon_p_bonf':  wilcoxon_p_bonf,
+            'Sig_Bonf_05':      (wilcoxon_p_bonf < 0.05) if pd.notna(wilcoxon_p_bonf) else False,
+        })
+
+df_ew_gof = pd.DataFrame(ew_gof_rows)
+df_ew_gof.to_csv(ew_gof_dir / f"East_vs_West_Fit_Quality_Stats_{mode_tag}.csv", index=False)
+
+print(f"\n{'='*125}")
+print(f"East vs. West Fit Quality Comparison (Paired Wilcoxon, Bonferroni m={m_tests} per model, mode={mode_tag})")
+print(f"{'='*125}")
+print(df_ew_gof.to_string(index=False, float_format=lambda x: f"{x:.4g}"))
+
+# Exact McNemar's test on paired Good Fit (p >= 0.05) pass rates
+mcnemar_rows = []
+for prefix, model_name in models_to_check:
+    col = f"{prefix}_pval"
+    piv = df_fits.pivot_table(
+        index=['Event', 'Satellite'],
+        columns='Orientation',
+        values=col,
+        aggfunc='first'
+    )
+    if not {'East', 'West'}.issubset(piv.columns):
+        continue
+    paired = piv[['East', 'West']].dropna()
+    e_good = paired['East'] >= 0.05
+    w_good = paired['West'] >= 0.05
+
+    both_good = int((e_good & w_good).sum())
+    east_only = int((e_good & ~w_good).sum())
+    west_only = int((~e_good & w_good).sum())
+    both_poor = int((~e_good & ~w_good).sum())
+
+    n_disc = east_only + west_only
+    mcnemar_p = binomtest(east_only, n_disc, 0.5, alternative='two-sided').pvalue if n_disc > 0 else np.nan
+
+    mcnemar_rows.append({
+        'Model':         model_name,
+        'N_Pairs':       len(paired),
+        'Both_Good':     both_good,
+        'East_Only':     east_only,
+        'West_Only':     west_only,
+        'Both_Poor':     both_poor,
+        'East_Pass_%':   e_good.mean() * 100.0,
+        'West_Pass_%':   w_good.mean() * 100.0,
+        'McNemar_p':     mcnemar_p,
+        'Sig_05':        (mcnemar_p < 0.05) if pd.notna(mcnemar_p) else False,
+    })
+
+df_mcnemar = pd.DataFrame(mcnemar_rows)
+df_mcnemar.to_csv(ew_gof_dir / f"East_vs_West_PassRate_McNemar_{mode_tag}.csv", index=False)
+
+print(f"\n{'='*105}")
+print(f"Paired Good-Fit Pass Rate (p >= 0.05): East vs. West (Exact McNemar's Test, mode={mode_tag})")
+print(f"{'='*105}")
+print(df_mcnemar.to_string(index=False, float_format=lambda x: f"{x:.4g}"))
+
+#%% Ellison-Ramaty Fit Quality Analysis: Hard vs. Soft Tails (Good vs. Poor Fits)
+er_gof_dir = BASE_DIR / "Stat_Plots"
+er_gof_dir.mkdir(parents=True, exist_ok=True)
+
+SGPS_CHANNELS = ['P1', 'P2A', 'P2B', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8A', 'P8B', 'P8C', 'P9', 'P10']
+
+# Compute the highest (last) non-background ChannelNum per spectrum
+df_non_bg = df_event_peaks[~df_event_peaks['IsBackground'].fillna(False)].copy()
+merge_cols = ['Event', 'Orientation'] if GROUP_BY_ORIENTATION_ONLY else ['Event', 'Satellite', 'Orientation']
+
+df_last_ch = (
+    df_non_bg.groupby(merge_cols, as_index=False)['ChannelNum']
+    .max()
+    .rename(columns={'ChannelNum': 'Last_NonBG_ChannelNum'})
+)
+
+df_er = (
+    df_fits.dropna(subset=['ER_log10_j0', 'ER_gamma', 'ER_E0', 'ER_chi2_red', 'ER_pval'])
+    .merge(df_last_ch, on=merge_cols, how='left')
+    .copy()
+)
+df_er['ER_GoodFit'] = df_er['ER_pval'] >= 0.05
+
+# Parameters to test: (column, display_label, is_log_axis, from_log10)
+test_vars = [
+    ('ER_log10_j0',           r'ER $j_0$',              True,  True),
+    ('ER_gamma',              r'ER $\gamma$',           False, False),
+    ('ER_E0',                 r'ER $E_0$ (MeV)',        True,  False),
+    ('Max_PFU_10MeV',         r'Peak >10 MeV PFU',      True,  False),
+    ('Last_NonBG_ChannelNum', r'Last Non-BG Channel',   False, False),
+]
+
+m_tests = len(test_vars)
+gof_rows = []
+
+for col, label, is_log, from_log10 in test_vars:
+    sub = df_er.dropna(subset=[col]).copy()
+    if is_log and not from_log10:
+        sub = sub[sub[col] > 0]
+
+    good_vals = sub.loc[sub['ER_GoodFit'], col]
+    poor_vals = sub.loc[~sub['ER_GoodFit'], col]
+
+    # 1. Binary comparison: Good (p >= 0.05) vs. Poor (p < 0.05)
+    mwu_p = np.nan
+    if len(good_vals) >= 3 and len(poor_vals) >= 3:
+        _, mwu_p = mannwhitneyu(good_vals, poor_vals, alternative='two-sided')
+    mwu_p_bonf = min(mwu_p * m_tests, 1.0) if pd.notna(mwu_p) else np.nan
+
+    # 2. Continuous Spearman correlation vs. ER_chi2_red (higher = worse fit)
+    rho_chi2, p_chi2 = spearmanr(sub[col], sub['ER_chi2_red'])
+    p_chi2_bonf = min(p_chi2 * m_tests, 1.0)
+
+    # 3. Continuous Spearman correlation vs. ER_rmse (unweighted log-flux error)
+    rho_rmse, p_rmse = spearmanr(sub[col], sub['ER_rmse'])
+    p_rmse_bonf = min(p_rmse * m_tests, 1.0)
+
+    gof_rows.append({
+        'Parameter':       col,
+        'N_Good':          len(good_vals),
+        'N_Poor':          len(poor_vals),
+        'Good_Med':        good_vals.median(),
+        'Poor_Med':        poor_vals.median(),
+        'MWU_p':           mwu_p,
+        'MWU_p_bonf':      mwu_p_bonf,
+        'Sig_MWU_05':      (mwu_p_bonf < 0.05) if pd.notna(mwu_p_bonf) else False,
+        'Rho_vs_Chi2Red':  rho_chi2,
+        'p_Chi2_bonf':     p_chi2_bonf,
+        'Sig_Chi2_05':     p_chi2_bonf < 0.05,
+        'Rho_vs_RMSE':     rho_rmse,
+        'p_RMSE_bonf':     p_rmse_bonf,
+        'Sig_RMSE_05':     p_rmse_bonf < 0.05,
+    })
+
+df_er_gof = pd.DataFrame(gof_rows)
+df_er_gof.to_csv(er_gof_dir / f"ER_Good_vs_Poor_Fit_Stats_{mode_tag}.csv", index=False)
+
+print(f"\n{'='*125}")
+print(f"Ellison-Ramaty Fit Quality vs. Spectral Parameters (Bonferroni m={m_tests}, mode={mode_tag})")
+print(f"{'='*125}")
+print(df_er_gof.to_string(index=False, float_format=lambda x: f"{x:.4g}"))
+
+
+# Plot: Good vs. Poor ER Fits (Boxplots) + Continuous Chi2_red Trends (Scatter)
+def p_to_stars(p):
+    """Convert p-value to standard significance stars."""
+    if pd.isna(p):
+        return ""
+    if p < 0.001:
+        return "***"
+    if p < 0.01:
+        return "**"
+    if p < 0.05:
+        return "*"
+    return ""
+
+# Global mean effective energy per ChannelNum across all satellites & events
+ch_energy_map = (
+    df_event_peaks.groupby('ChannelNum')['EffectiveEnergy']
+    .mean()
+    .to_dict()
+)
+
+fig, axes = plt.subplots(2, len(test_vars), figsize=(5.4 * len(test_vars), 11.0), layout='constrained')
+rng = np.random.default_rng(42)
+gof_colors = {True: '#2ca02c', False: '#d62728'}  # Green = Good, Red = Poor
+
+for j, (col, label, is_log, from_log10) in enumerate(test_vars):
+    sub = df_er.dropna(subset=[col]).copy()
+    if is_log and not from_log10:
+        sub = sub[sub[col] > 0]
+
+    vals_plot = (10.0 ** sub[col]) if from_log10 else sub[col]
+    stat_row = df_er_gof.loc[df_er_gof['Parameter'] == col].iloc[0]
+    is_ch_col = (col == 'Last_NonBG_ChannelNum')
+
+    # --- Top Row: Boxplot (Good vs. Poor) ---
+    ax_box = axes[0, j]
+    pair_max = []
+    for pos, is_good in [(0, True), (1, False)]:
+        v = vals_plot[sub['ER_GoodFit'] == is_good].to_numpy(dtype=float)
+        if len(v) == 0:
+            continue
+        pair_max.append(np.max(v))
+        ax_box.boxplot(
+            [v], positions=[pos], widths=0.48, patch_artist=True, showfliers=False,
+            boxprops=dict(facecolor=gof_colors[is_good], edgecolor='black', alpha=0.55, linewidth=1.2),
+            medianprops=dict(color='black', linewidth=2.0),
+            whiskerprops=dict(color='black', linewidth=1.2),
+            capprops=dict(color='black', linewidth=1.2),
+            zorder=3
+        )
+        jitter = rng.uniform(-0.10, 0.10, size=len(v))
+        ax_box.scatter(
+            np.full(len(v), pos) + jitter, v,
+            color=gof_colors[is_good], edgecolor='black', linewidth=0.6,
+            s=32, alpha=0.8, zorder=4
+        )
+
+    if is_log:
+        ax_box.set_yscale('log')
+        ax_box.yaxis.set_major_locator(LogLocator(base=10.0, numticks=8))
+        ax_box.yaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
+    elif is_ch_col:
+        ch_ticks = sorted(sub[col].dropna().astype(int).unique())
+        ax_box.set_yticks(ch_ticks)
+        ax_box.set_yticklabels([SGPS_CHANNELS[i] for i in ch_ticks], fontsize=FONT_SIZE - 5)
+
+    # Significance bracket if MWU Bonferroni-significant
+    stars = p_to_stars(stat_row['MWU_p_bonf'])
+    if stars and pair_max:
+        ymin, ymax = ax_box.get_ylim()
+        top = max(pair_max)
+        if is_log:
+            span = np.log10(ymax) - np.log10(ymin)
+            yb = top * (10 ** (0.04 * span))
+            yt = yb * (10 ** (0.03 * span))
+            y_txt = yt * (10 ** (0.01 * span))
+            ax_box.set_ylim(ymin, max(ymax, y_txt * (10 ** (0.12 * span))))
+        else:
+            span = ymax - ymin
+            yb = top + 0.04 * span
+            yt = yb + 0.03 * span
+            y_txt = yt + 0.01 * span
+            ax_box.set_ylim(ymin, max(ymax, y_txt + 0.12 * span))
+        ax_box.plot([0, 0, 1, 1], [yb, yt, yt, yb], color='black', linewidth=1.3, zorder=5)
+        ax_box.text(0.5, y_txt, stars, ha='center', va='bottom',
+                    fontsize=FONT_SIZE - 3, fontweight='bold')
+
+    # Secondary right y-axis with mean effective energy (locked to final y-limits)
+    if is_ch_col:
+        ax_box_r = ax_box.twinx()
+        ax_box_r.set_ylim(ax_box.get_ylim())
+        ax_box_r.set_yticks(ch_ticks)
+        ax_box_r.set_yticklabels(
+            [f"{ch_energy_map[i]:.3g}".rstrip('.') if i in ch_energy_map else "-" for i in ch_ticks],
+            fontsize=FONT_SIZE - 5
+        )
+        ax_box_r.set_ylabel('Effective Energy (MeV)', fontweight='bold')
+
+    ax_box.set_xticks([0, 1])
+    ax_box.set_xticklabels([f"Good\n(n={int(stat_row['N_Good'])})", f"Poor\n(n={int(stat_row['N_Poor'])})"],
+                           fontsize=FONT_SIZE - 4)
+    ax_box.set_xlim(-0.55, 1.55)
+    ax_box.set_ylabel(label, fontweight='bold')
+    ax_box.grid(True, axis='y', linestyle='--', alpha=0.4)
+
+    # --- Bottom Row: Scatter (Parameter vs. ER_chi2_red) ---
+    ax_sc = axes[1, j]
+    for is_good, lbl in [(False, 'Poor (p < 0.05)'), (True, 'Good (p >= 0.05)')]:
+        mask = sub['ER_GoodFit'] == is_good
+        ax_sc.scatter(
+            vals_plot[mask], sub.loc[mask, 'ER_chi2_red'],
+            color=gof_colors[is_good], edgecolor='black', linewidth=0.6,
+            s=40, alpha=0.8, label=lbl, zorder=4 if is_good else 3
+        )
+
+    ax_sc.set_yscale('log')
+    if is_log:
+        ax_sc.set_xscale('log')
+        ax_sc.xaxis.set_major_locator(LogLocator(base=10.0, numticks=6))
+        ax_sc.xaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
+    elif is_ch_col:
+        ch_ticks = sorted(sub[col].dropna().astype(int).unique())
+        ax_sc.set_xticks(ch_ticks)
+        ax_sc.set_xticklabels([SGPS_CHANNELS[i] for i in ch_ticks], rotation=45, ha='right', fontsize=FONT_SIZE - 6)
+
+        # Secondary top x-axis with mean effective energy
+        ax_sc_t = ax_sc.twiny()
+        ax_sc_t.set_xlim(ax_sc.get_xlim())
+        ax_sc_t.set_xticks(ch_ticks)
+        ax_sc_t.set_xticklabels(
+            [f"{ch_energy_map[i]:.3g}" if i in ch_energy_map else "-" for i in ch_ticks],
+            rotation=45, ha='left', fontsize=FONT_SIZE - 6
+        )
+        ax_sc_t.set_xlabel('Mean Effective Energy (MeV)', fontweight='bold', labelpad=8)
+
+    rho_val = stat_row['Rho_vs_Chi2Red']
+    sp_stars = p_to_stars(stat_row['p_Chi2_bonf'])
+    ax_sc.text(
+        0.04, 0.95,
+        f"$\\rho$ = {rho_val:.2f} {sp_stars}",
+        transform=ax_sc.transAxes, ha='left', va='top',
+        fontsize=FONT_SIZE - 4, fontweight='bold',
+        bbox=dict(boxstyle='round,pad=0.3', facecolor='white', edgecolor='gray', alpha=0.85)
+    )
+
+    ax_sc.set_xlabel(label, fontweight='bold')
+    if j == 0:
+        ax_sc.set_ylabel(r'ER $\chi^2_{\mathrm{red}}$', fontweight='bold')
+    ax_sc.grid(True, linestyle='--', alpha=0.4)
+
+fig.suptitle(
+    f"Ellison-Ramaty Fit Quality vs. Spectral Hardness & Intensity",
+    fontweight='bold'
+)
+fig.supxlabel(
+    f"* $p_{{\\mathrm{{adj}}}}$ < 0.05   |   ** $p_{{\\mathrm{{adj}}}}$ < 0.01   |   *** $p_{{\\mathrm{{adj}}}}$ < 0.001  (Bonferroni m={m_tests})",
+    fontsize=FONT_SIZE - 5, color='dimgray'
+)
+
+save_path = er_gof_dir / f"ER_Fit_Quality_Hard_vs_Soft_{mode_tag}.png"
+fig.savefig(save_path, dpi=300, bbox_inches='tight')
+plt.show()
+plt.close(fig)
 
 #%% Plot All Absolute Max Energy Spectra with Fits (Color = East/West, Shape = Satellite)
-PLOT_BOOL = False
+PLOT_BOOL = True  # Set False to skip plotting all spectra
 if PLOT_BOOL:
     PLOT_BEST_FIT_ONLY = False  # Set True to only draw the AICc-winning fit
 
@@ -615,7 +987,7 @@ if PLOT_BOOL:
             if not df_bg.empty:
                 ax.plot(
                     df_bg['ChannelNum'], df_bg['TotalMaxFlux'],
-                    color=color, linestyle='none', marker=marker, markersize=10 + ms_boost,
+                    color=color, linestyle='none', marker=marker, markersize=16 + ms_boost,
                     markerfacecolor='lightgray', markeredgecolor=color, markeredgewidth=1.4,
                     alpha=0.5, zorder=5
                 )
@@ -623,7 +995,7 @@ if PLOT_BOOL:
             if not df_real.empty:
                 ax.plot(
                     df_real['ChannelNum'], df_real['TotalMaxFlux'],
-                    color=color, linestyle='none', marker=marker, markersize=13 + ms_boost,
+                    color=color, linestyle='none', marker=marker, markersize=16 + ms_boost,
                     markeredgecolor='black', markeredgewidth=1.2,
                     alpha=0.85, zorder=6
                 )
@@ -664,33 +1036,34 @@ if PLOT_BOOL:
                     er_flux = ellison_ramaty(E_pts, fit_row['ER_log10_j0'], fit_row['ER_gamma'], fit_row['ER_E0'])
                     ax.plot(
                         ch_pts, er_flux, color=fit_color, linestyle=fit_linestyles['ER'],
-                        linewidth=2.6 if is_best else 1.5, alpha=0.9 if is_best else 0.35,
-                        zorder=4 if is_best else 3
+                        linewidth=3, #if is_best else 1.5, 
+                        alpha=0.9, #if is_best else 0.35,
+                        zorder=4 #if is_best else 3
                     )
 
-            if pd.notna(fit_row['Band_log10_j0']):
-                is_best = (best_model == 'Band')
-                if not PLOT_BEST_FIT_ONLY or is_best:
-                    delta_gamma = fit_row['Band_gamma_b'] - fit_row['Band_gamma_a']
-                    band_flux = band(E_pts, fit_row['Band_log10_j0'], fit_row['Band_gamma_a'], delta_gamma, fit_row['Band_E0'])
-                    ax.plot(
-                        ch_pts, band_flux, color=fit_color, linestyle=fit_linestyles['Band'],
-                        linewidth=2.6 if is_best else 1.5, alpha=0.9 if is_best else 0.35,
-                        zorder=4 if is_best else 3
-                    )
+            # if pd.notna(fit_row['Band_log10_j0']):
+            #     is_best = (best_model == 'Band')
+            #     if not PLOT_BEST_FIT_ONLY or is_best:
+            #         delta_gamma = fit_row['Band_gamma_b'] - fit_row['Band_gamma_a']
+            #         band_flux = band(E_pts, fit_row['Band_log10_j0'], fit_row['Band_gamma_a'], delta_gamma, fit_row['Band_E0'])
+            #         ax.plot(
+            #             ch_pts, band_flux, color=fit_color, linestyle=fit_linestyles['Band'],
+            #             linewidth=2.6 if is_best else 1.5, alpha=0.9 if is_best else 0.35,
+            #             zorder=4 if is_best else 3
+            #         )
 
-            if pd.notna(fit_row['WG_log10_j0']):
-                is_best = (best_model == 'WangGuo')
-                if not PLOT_BEST_FIT_ONLY or is_best:
-                    wg_flux = wang_guo(E_pts, fit_row['WG_log10_j0'], fit_row['WG_gamma'], fit_row['WG_Ec'], fit_row['WG_alpha'])
-                    ax.plot(
-                        ch_pts, wg_flux, color=fit_color, linestyle=fit_linestyles['WangGuo'],
-                        linewidth=2.8 if is_best else 1.6, alpha=0.9 if is_best else 0.35,
-                        zorder=4 if is_best else 3
-                    )
+            # if pd.notna(fit_row['WG_log10_j0']):
+            #     is_best = (best_model == 'WangGuo')
+            #     if not PLOT_BEST_FIT_ONLY or is_best:
+            #         wg_flux = wang_guo(E_pts, fit_row['WG_log10_j0'], fit_row['WG_gamma'], fit_row['WG_Ec'], fit_row['WG_alpha'])
+            #         ax.plot(
+            #             ch_pts, wg_flux, color=fit_color, linestyle=fit_linestyles['WangGuo'],
+            #             linewidth=2.8 if is_best else 1.6, alpha=0.9 if is_best else 0.35,
+            #             zorder=4 if is_best else 3
+            #         )
 
         energy_labels = [
-            f"{df_event.loc[df_event['Channel'] == ch, 'EffectiveEnergy'].mean():.1f}"
+            f"{df_event.loc[df_event['Channel'] == ch, 'EffectiveEnergy'].mean():.3g}"
             if not df_event[df_event['Channel'] == ch].empty and 'EffectiveEnergy' in df_event.columns
             else "-"
             for ch in SGPS_CHANNELS
@@ -714,11 +1087,11 @@ if PLOT_BOOL:
 
         handles = [
             Line2D([0], [0], marker='o', color='w', markerfacecolor=orient_colors['East'],
-                   markeredgecolor='black', markersize=12, label='East'),
+                   markeredgecolor='black', markersize=16, label='East'),
             Line2D([0], [0], marker='o', color='w', markerfacecolor=orient_colors['West'],
-                   markeredgecolor='black', markersize=12, label='West'),
+                   markeredgecolor='black', markersize=16, label='West'),
             Line2D([0], [0], marker='o', color='w', markerfacecolor='lightgray',
-                   markeredgecolor='gray', markeredgewidth=1.4, markersize=10,
+                   markeredgecolor='gray', markeredgewidth=1.4, markersize=16,
                    alpha=0.6, label='Background'),
             Line2D([0], [0], color='none', label=''),
         ]
@@ -726,17 +1099,17 @@ if PLOT_BOOL:
             handles.append(
                 Line2D([0], [0], marker=sat_markers.get(sat, 'o'), color='w',
                        markerfacecolor='white', markeredgecolor='black',
-                       markeredgewidth=1.5, markersize=11 + sat_size_offset.get(sat, 0),
+                       markeredgewidth=1.5, markersize=16 + sat_size_offset.get(sat, 0),
                        label=sat)
             )
         handles.extend([
             Line2D([0], [0], color='none', label=''),
             Line2D([0], [0], color='black', linestyle=fit_linestyles['ER'],
-                   linewidth=2.4, label='ER Fit'),
-            Line2D([0], [0], color='black', linestyle=fit_linestyles['Band'],
-                   linewidth=2.4, label='Band Fit'),
-            Line2D([0], [0], color='black', linestyle=fit_linestyles['WangGuo'],
-                   linewidth=2.4, label='Wang-Guo Fit'),
+                   linewidth=4, label='Ellison-Ramaty Fit'),
+            # Line2D([0], [0], color='black', linestyle=fit_linestyles['Band'],
+            #        linewidth=4, label='Band Fit'),
+            # Line2D([0], [0], color='black', linestyle=fit_linestyles['WangGuo'],
+            #        linewidth=4, label='Wang-Guo Fit'),
         ])
 
         ax.legend(handles=handles, bbox_to_anchor=(1.02, 1), loc='upper left',
@@ -747,7 +1120,7 @@ if PLOT_BOOL:
         s_scale = meta.get('S_Scale', 'Unknown')
 
         pfu_str = f"{pfu_val:,.0f} pfu" if pd.notna(pfu_val) and pfu_val >= 10 else (
-            f"{pfu_val:.1f} pfu" if pd.notna(pfu_val) else "N/A"
+            f"{pfu_val:.0f} pfu" if pd.notna(pfu_val) else "N/A"
         )
         info_text = f">10 MeV Max: {pfu_str}\nNOAA Scale: {s_scale}"
 
@@ -874,7 +1247,7 @@ if PLOT_ALL_COMBINED:
 
     # Global mean effective energy labels across all events
     energy_labels = [
-        f"{df_event_peaks.loc[df_event_peaks['Channel'] == ch, 'EffectiveEnergy'].mean():.1f}"
+        f"{df_event_peaks.loc[df_event_peaks['Channel'] == ch, 'EffectiveEnergy'].mean():.3g}"
         if not df_event_peaks[df_event_peaks['Channel'] == ch].empty and 'EffectiveEnergy' in df_event_peaks.columns
         else "-"
         for ch in SGPS_CHANNELS
@@ -893,7 +1266,7 @@ if PLOT_ALL_COMBINED:
     ax.set_ylabel('Proton Flux (#/cm²/s/sr/MeV)', fontweight='bold', labelpad=10)
     ax.set_title(
         f"All Absolute (Total Max) Peak Energy Spectra — Ellison-Ramaty Fits\n"
-        f"({n_events} Events, mode={mode_tag})",
+        f"({n_events} Events)",
         fontweight='bold', pad=15
     )
 
@@ -1073,7 +1446,7 @@ if PLOT_ALL_BY_SSCALE:
 
     # Global mean effective energy labels across all events
     energy_labels = [
-        f"{df_event_peaks.loc[df_event_peaks['Channel'] == ch, 'EffectiveEnergy'].mean():.1f}"
+        f"{df_event_peaks.loc[df_event_peaks['Channel'] == ch, 'EffectiveEnergy'].mean():.3g}"
         if not df_event_peaks[df_event_peaks['Channel'] == ch].empty and 'EffectiveEnergy' in df_event_peaks.columns
         else "-"
         for ch in SGPS_CHANNELS
@@ -1092,7 +1465,7 @@ if PLOT_ALL_BY_SSCALE:
     ax.set_ylabel('Proton Flux (#/cm²/s/sr/MeV)', fontweight='bold', labelpad=10)
     ax.set_title(
         f"All Absolute (Total Max) Peak Energy Spectra by Storm Severity — Ellison-Ramaty Fits\n"
-        f"({n_events} Events, mode={mode_tag})",
+        f"({n_events} Events)",
         fontweight='bold', pad=15
     )
 
@@ -1180,19 +1553,6 @@ def compute_spearman_with_p(df_sub, cols, title):
     print(pval_df.to_string(float_format=lambda x: f"{x:8.4g}"))
 
     return corr_df, pval_df
-
-
-def p_to_stars(p):
-    """Convert p-value to standard significance stars."""
-    if pd.isna(p):
-        return ""
-    if p < 0.001:
-        return "***"
-    if p < 0.01:
-        return "**"
-    if p < 0.05:
-        return "*"
-    return ""
 
 
 def plot_corr_heatmap(corr_mat, pval_mat, title, save_path, figsize=(8, 7)):
@@ -1601,7 +1961,7 @@ def plot_ew_overall_boxplots(df_sub, params, model_name, save_path, bonferroni=T
         ax.set_visible(False)
 
     fig.suptitle(
-        f"{model_name} Fit Coefficients — East vs. West (All Events, mode={mode_tag})",
+        f"{model_name} Fit Coefficients — East vs. West (All Events)",
         fontweight='bold', y=0.98
     )
     corr_note = f"Bonferroni m={n_params}" if bonferroni else "uncorrected"
@@ -1746,7 +2106,7 @@ for s_scale in s_scale_order:
         continue
     n_events = df_fits.loc[df_fits['S_Scale'] == s_scale, 'Event'].nunique()
     print(f"\n{'='*90}")
-    print(f"East vs. West Stats — {s_scale} ({n_events} unique events, mode={mode_tag})")
+    print(f"East vs. West Stats — {s_scale} ({n_events} unique events)")
     print(f"{'='*90}")
     print(df_out.drop(columns=['S_Scale']).to_string(index=False, float_format=lambda x: f"{x:.4g}"))
 
@@ -1764,7 +2124,7 @@ def plot_s_scale_boxplots(df_sub, params, model_name, save_path, bonferroni=True
     fig = plt.figure(figsize=(7 * ncols, fig_height), layout='constrained')
     fig.get_layout_engine().set(h_pad=0.15, w_pad=0.15)
     fig.suptitle(
-        f"{model_name} Fit Coefficients Across NOAA S-Scales (mode={mode_tag})",
+        f"{model_name} Fit Coefficients Across NOAA S-Scales",
         fontweight='bold'
     )
 
@@ -2167,7 +2527,7 @@ legend_handles = [
 ax.legend(handles=legend_handles, loc='lower right', frameon=True, fontsize=FONT_SIZE - 4)
 
 fig.suptitle(
-    f"Spectral Parameter Scaling with Storm Intensity\n(mode={mode_tag})",
+    f"Spectral Parameter Scaling with Storm Intensity\n",
     fontweight='bold'
 )
 fig.supxlabel(
@@ -2240,7 +2600,7 @@ ax.grid(True, axis='x', linestyle='--', alpha=0.4, zorder=0)
 ax.legend(handles=legend_handles, loc='lower right', frameon=True, fontsize=FONT_SIZE - 4)
 
 fig.suptitle(
-    f"Ellison-Ramaty Parameter Scaling with Storm Intensity\n(mode={mode_tag})",
+    f"Ellison-Ramaty Parameter Scaling with Storm Intensity\n",
     fontweight='bold'
 )
 fig.supxlabel(
